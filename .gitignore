@@ -9,6 +9,9 @@ reports/
 .env
 .env.*
 
+# Local prompt (nao versionar)
+prompt_mestre_gateway_de_controle_de_tps_e_prioriza_o_din_mica.md
+
 # Node.js / TypeScript
 node_modules/
 dist/
