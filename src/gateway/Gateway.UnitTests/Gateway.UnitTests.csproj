@@ -19,9 +19,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\gateway\Gateway.Domain\Gateway.Domain.csproj" />
-    <ProjectReference Include="..\..\src\gateway\Gateway.Application\Gateway.Application.csproj" />
-    <ProjectReference Include="..\..\src\gateway\Gateway.Infrastructure\Gateway.Infrastructure.csproj" />
+    <ProjectReference Include="..\Gateway.Domain\Gateway.Domain.csproj" />
+    <ProjectReference Include="..\Gateway.Application\Gateway.Application.csproj" />
+    <ProjectReference Include="..\Gateway.Infrastructure\Gateway.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

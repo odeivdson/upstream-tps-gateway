@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="../../tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj" />
+  <Project Path="Gateway.Api/Gateway.Api.csproj" />
+  <Project Path="Gateway.Application/Gateway.Application.csproj" />
+  <Project Path="Gateway.Domain/Gateway.Domain.csproj" />
+  <Project Path="Gateway.Infrastructure/Gateway.Infrastructure.csproj" />
+  <Project Path="Gateway.UnitTests/Gateway.UnitTests.csproj" />
+</Solution>

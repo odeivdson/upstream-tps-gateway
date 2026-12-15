@@ -10,7 +10,7 @@ down: ## Para e remove os containers e volumes temporarios
 	docker compose down -v
 
 build: ## Compila a solution .NET e os projetos NestJS
-	dotnet build upstream-tps-gateway.slnx
+	dotnet build src/gateway/Gateway.slnx
 	cd src/fornecedor && npm run build
 	cd src/app-client && npm run build
 
@@ -18,7 +18,7 @@ logs: ## Acompanha os logs do gateway e do fornecedor
 	docker compose logs -f gateway fornecedor
 
 test-unit: ## Executa testes unitarios xUnit (dominio, hot path, resiliencia)
-	dotnet test tests/Gateway.UnitTests/Gateway.UnitTests.csproj --verbosity normal
+	dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --verbosity normal
 
 test-e2e: ## Executa suite E2E completa (xUnit + NBomber)
 	dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj --verbosity normal
@@ -33,4 +33,4 @@ chaos-redis-recover: ## Restaura o Redis para validar recuperacao HalfOpen -> Cl
 	docker compose start redis
 
 clean: ## Limpa artefatos de build .NET
-	dotnet clean upstream-tps-gateway.slnx
+	dotnet clean src/gateway/Gateway.slnx

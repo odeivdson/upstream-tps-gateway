@@ -23,10 +23,10 @@ jobs:
           node-version: "22"
 
       - name: Restore & Build .NET Solution
-        run: dotnet build upstream-tps-gateway.slnx --configuration Release
+        run: dotnet build src/gateway/Gateway.slnx --configuration Release
 
       - name: Run Unit Tests
-        run: dotnet test tests/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --verbosity normal
+        run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --verbosity normal
 
       - name: Build Fornecedor (NestJS)
         working-directory: src/fornecedor

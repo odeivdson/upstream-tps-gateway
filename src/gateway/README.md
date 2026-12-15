@@ -18,6 +18,7 @@ Implementação em **.NET 10 (JIT padrão, sem Native AOT)** seguindo **Arquitet
 ## Execução Isolada
 
 ```bash
-dotnet build ../../upstream-tps-gateway.slnx
+dotnet build Gateway.slnx
+dotnet test Gateway.UnitTests/Gateway.UnitTests.csproj
 dotnet run --project Gateway.Api/Gateway.Api.csproj
 ```
