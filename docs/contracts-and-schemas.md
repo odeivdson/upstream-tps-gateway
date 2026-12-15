@@ -1,10 +1,10 @@
-# Contratos e Schemas — `upstream-tps-gateway`
+# Contracts and Schemas — `upstream-tps-gateway`
 
-## 1. Documento de Configuração no MongoDB (`gateway_db.gateway_configs`)
+## 1. MongoDB Configuration Document (`gateway_db.gateway_configs`)
 
-Documento único com `_id: "active_config"`.
+Single versioned document with `_id: "active_config"`.
 
-### Exemplo Válido
+### Valid Example
 ```json
 {
   "_id": "active_config",
@@ -39,38 +39,38 @@ Documento único com `_id: "active_config"`.
 }
 ```
 
-### Exemplos Inválidos (Rejeitados pelo `SnapshotValidator`)
-1. **Soma excede o teto global:** `sum(lanes[].baseTps) = 27 > globalMaxTps (25)`.
-2. **Ausência da lane `default`:** Nenhuma lane com `id: "default"`.
-3. **Prioridade da `default` maior que lane categorizada:** `default.priority = 1` enquanto `payments.priority = 2`.
-4. **Rotas duplicadas/ambíguas após normalização:** `"/api/v1/orders/"` e `"/API/V1/ORDERS"` com mesmo `method`.
+### Invalid Examples (Rejected by `SnapshotValidator`)
+1. **Sum exceeds global ceiling:** `sum(lanes[].baseTps) = 27 > globalMaxTps (25)`.
+2. **Missing `default` lane:** No lane with `id: "default"`.
+3. **`default` lane priority higher than categorized lane:** `default.priority = 1` while `payments.priority = 2`.
+4. **Duplicate/ambiguous routes after normalization:** `"/api/v1/orders/"` and `"/API/V1/ORDERS"` with the same `method`.
 
-Em qualquer rejeição, o gateway mantém o último snapshot válido e expõe `lastRejectedVersion` e `lastValidationError` em `GET /_internal/status` e `gw:status:global`.
+On any rejection, the gateway keeps the last valid snapshot active and exposes `lastRejectedVersion` and `lastValidationError` via `GET /_internal/status` and `gw:status:global`.
 
 ---
 
-## 2. Chaves Online no Redis
+## 2. Online Redis Keys
 
-| Chave | Tipo / TTL | Conteúdo |
+| Key | Type / TTL | Payload |
 | :--- | :--- | :--- |
-| `gw:status:global` | JSON String (TTL `5s`) | `globalMaxTps`, `effectiveGlobalMaxTps`, `activeConfigVersion`, `lastRejectedVersion`, `lastValidationError`, `circuitBreakerState`, `activeReplicas`, `updatedAt` |
-| `gw:status:lanes` | JSON String (TTL `5s`) | Lista por lane: `laneId`, `baseTps`, `priority`, `enabled`, `enforcementMode`, `current1sTps`, `borrowedTps` |
-| `gw:instances:{id}` | String (TTL `3s`) | Heartbeat da réplica para descoberta dinâmica de `replicaCount` |
+| `gw:status:global` | JSON String (TTL `5s`) | `globalMaxTps`, `effectiveGlobalMaxTps`, `activeConfigVersion`, `lastRejectedVersion`, `lastValidationError`, `circuitBreakerState`, `activeReplicas`, `updatedAtUtc` |
+| `gw:status:lanes` | JSON String (TTL `5s`) | Per-lane list: `laneId`, `baseTps`, `priority`, `enabled`, `enforcementMode`, `current1sTps`, `borrowedTps` |
+| `gw:instances:{id}` | String (TTL `3s`) | Instance heartbeat for dynamic `replicaCount` discovery |
 
 ---
 
-## 3. Catálogo de Métricas (`System.Diagnostics.Metrics`)
+## 3. Metrics Catalog (`System.Diagnostics.Metrics`)
 
-Todas as métricas usam `TagList` na *stack* (zero-alloc) e são exportadas em `/metrics`:
+All metrics use stack-allocated `TagList` (zero-alloc) and are exported at `/metrics`:
 
-| Métrica | Tipo | Tags Principais | Descrição |
+| Metric | Type | Primary Tags | Description |
 | :--- | :--- | :--- | :--- |
-| `gw.requests.total` | Counter | `lane`, `status`, `decision_source` | Total de requisições (`rate_limited_redis`, `rate_limited_local`, `upstream_passthru`, `would_rate_limit`, `lane_disabled`) |
-| `gw.quota.borrowed.total` | Counter | `lane` | Requisições admitidas via empréstimo de capacidade ociosa |
-| `gw.redis.cb.state` | ObservableGauge | — | Estado atual do Circuit Breaker (`0=Closed`, `1=Open`, `2=HalfOpen`) |
-| `gw.auth.failures.total` | Counter | `reason` | Falhas de autenticação (`401`) ou autorização por lane (`403`) |
-| `gw.snapshot.reload.failures` | Counter | `reason` | Falhas de polling ou validação de snapshot no MongoDB |
-| `gw.aimd.effective_max_tps` | ObservableGauge | — | Teto efetivo atual após ajuste AIMD |
-| `gw.upstream.ratelimit.remaining` | Histogram / Gauge | `lane` | Valor observado de `X-RateLimit-Remaining` retornado pelo fornecedor |
-| `gw.request.duration.ms` | Histogram | `lane`, `status` | Latência ponta a ponta no gateway (ms) |
-| `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Latência exclusiva da chamada ao fornecedor (ms) |
+| `gw.requests.total` | Counter | `lane`, `status`, `decision_source` | Total requests (`rate_limited_redis`, `rate_limited_local`, `upstream_passthru`, `would_rate_limit`, `lane_disabled`) |
+| `gw.quota.borrowed.total` | Counter | `lane` | Requests admitted via idle capacity borrowing |
+| `gw.redis.cb.state` | ObservableGauge | — | Circuit breaker state (`0=Closed`, `1=Open`, `2=HalfOpen`) |
+| `gw.auth.failures.total` | Counter | `reason` | Authentication (`401`) or lane authorization (`403`) failures |
+| `gw.snapshot.reload.failures` | Counter | `reason` | MongoDB poll or snapshot validation failures |
+| `gw.aimd.effective_max_tps` | ObservableGauge | — | Current effective global ceiling after AIMD adjustment |
+| `gw.upstream.ratelimit.remaining` | Histogram | `lane` | Observed `X-RateLimit-Remaining` header from upstream |
+| `gw.request.duration.ms` | Histogram | `lane`, `status` | End-to-end gateway request latency (ms) |
+| `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Upstream call duration (ms) |

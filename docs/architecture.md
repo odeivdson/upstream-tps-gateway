@@ -1,30 +1,30 @@
-# Arquitetura — `upstream-tps-gateway`
+# Architecture — `upstream-tps-gateway`
 
-## 1. Arquitetura Hexagonal (Ports & Adapters)
+## 1. Hexagonal Architecture (Ports & Adapters)
 
 ```
 Gateway.Api (ControllerBase, Swagger, BackgroundWorkers, Health/Metrics)
-   └──► Gateway.Application (Casos de Uso, Inbound/Outbound Ports)
+   └──► Gateway.Application (Use Cases, Inbound/Outbound Ports)
            └──► Gateway.Domain (Snapshot, RouteMatcher, SnapshotValidator, LocalQuotaCalculator)
-Gateway.Infrastructure (Implementa Ports: Redis Lua, Mongo Sync, CB Lock-Free, Anel Circular, JWKS Validator, YARP Forwarder, Telemetry)
+Gateway.Infrastructure (Adapter Implementations: Redis Lua, Mongo Sync, Lock-Free CB, Circular Limiter, JWKS Validator, YARP Forwarder, Telemetry)
 ```
 
-- **`Gateway.Domain`**: Zero dependências de infraestrutura ou framework. Contém regras puras de matching de rotas, validação de invariantes (`sum(baseTps) <= globalMaxTps`) e rateio de cotas locais.
-- **`Gateway.Application`**: Define os contratos (`IRateLimiter`, `ISnapshotProvider`, `ITokenValidator`, `IUpstreamAuthProvider`, `IStatusPublisher`, `IGatewayTelemetry`).
-- **`Gateway.Infrastructure`**: Isola Redis (`StackExchange.Redis`), MongoDB (`MongoDB.Driver`), Keycloak JWKS (`HttpClient` + `System.IdentityModel.Tokens.Jwt`), YARP (`IHttpForwarder`) e OpenTelemetry.
-- **`Gateway.Api`**: Orquestra o pipeline HTTP de entrada, health checks semânticos e endpoints operacionais `/_internal/*`.
+- **`Gateway.Domain`**: Zero external or framework dependencies. Contains pure route matching, invariant validation (`sum(baseTps) <= globalMaxTps`), and local quota calculation rules.
+- **`Gateway.Application`**: Defines inbound/outbound ports (`IRateLimiter`, `ISnapshotProvider`, `ITokenValidator`, `IUpstreamAuthProvider`, `IAimdController`, `IReplicaDiscovery`, `IGatewayTelemetry`).
+- **`Gateway.Infrastructure`**: Isolates Redis (`StackExchange.Redis`), MongoDB (`MongoDB.Driver`), Keycloak JWKS (`HttpClient` + `JsonWebTokenHandler`), YARP (`IHttpForwarder`), and OpenTelemetry.
+- **`Gateway.Api`**: Orchestrates the inbound HTTP pipeline, semantic health probes, and `/_internal/*` operational diagnostics.
 
-## 2. Fluxo do *Hot Path* (Zero-Alloc / Zero-Disco)
+## 2. Hot Path Flow (Zero-Alloc / Zero-Disk)
 
-1. **Autenticação Local:** `InboundJwtAuthValidator` extrai o token Bearer via `ReadOnlySpan<char>` e valida assinatura + claims (`iss`, `aud`, `exp`, `nbf`, `azp`) contra o conjunto JWKS publicado atomicamente via `Volatile.Read`. Falhas retornam `401` sem consumir cota.
-2. **Resolução de Snapshot e Rota:** Lê o snapshot ativo via `Volatile.Read`. Aplica `RouteMatcher` (*longest-prefix* normalizado + precedência de método específico sobre `"*"`). Se não houver match, direciona à lane `default`.
-3. **Kill-Switch e Autorização:** Se `enabled == false`, retorna `503 Service Unavailable` (`X-Gateway-Decision: lane_disabled`). Se `allowedClientIds` estiver preenchido e o `azp`/`client_id` não constar, retorna `403 Forbidden`.
-4. **Admissão de TPS (Redis Lua ou Fallback Circular):**
-   - Com circuito `Closed`: executa `EVALSHA` atômico no Redis (`15–30 ms` timeout).
-   - Em falha/timeout do Redis: `LockFreeCircuitBreaker` transiciona para `Open` e desvia sem alocação para `FastCircularWindowLimiter` (anel `long[]` com `Stopwatch.GetTimestamp()`, saída rápida sem *spin*).
-   - Em modo `enforcementMode = shadow`: executa o cálculo, registra `X-Gateway-Decision: would_rate_limit` e encaminha sem bloquear.
-5. **Proxy de Fluxo Bruto (YARP):** `IHttpForwarder` sobre `SocketsHttpHandler` (`AllowAutoRedirect = false`, `AutomaticDecompression = None`) remove `Authorization` e headers *hop-by-hop*, aplica `IUpstreamAuthProvider` e transmite o stream bruto ao `fornecedor`.
+1. **Local JWT Authentication:** `InboundJwtAuthValidator` parses `Authorization: Bearer ...` via `ReadOnlySpan<char>` and validates signature + claims (`iss`, `aud`, `exp`, `nbf`, `azp`) against the atomically published JWKS snapshot (`Volatile.Read`). Invalid/missing tokens return `401` before consuming any TPS quota.
+2. **Snapshot & Route Resolution:** Reads the active immutable snapshot via `Volatile.Read` and applies `RouteMatcher` (normalized longest-prefix + specific HTTP method precedence over `"*"`). Unmatched paths fall back to the `default` lane.
+3. **Kill-Switch & Lane Authorization:** If `enabled == false`, returns `503 Service Unavailable` (`X-Gateway-Decision: lane_disabled`). If `allowedClientIds` is non-empty and does not contain `azp`/`client_id`, returns `403 Forbidden`.
+4. **TPS Admission (Redis Lua or Circular Fallback):**
+   - `Closed` circuit: executes atomic `EVALSHA` in Redis (`15–30 ms` timeout).
+   - Redis failure/timeout: `LockFreeCircuitBreaker` opens and fails over without allocations to `FastCircularWindowLimiter` (pre-allocated `long[]` ring with `Stopwatch.GetTimestamp()`, fast-fail without spin) bounded by an instance-level global limiter.
+   - `enforcementMode = shadow`: evaluates quota, sets `X-Gateway-Decision: would_rate_limit`, and forwards without blocking.
+5. **Raw Stream Proxy (YARP):** `IHttpForwarder` over `SocketsHttpHandler` (`AllowAutoRedirect = false`, `AutomaticDecompression = None`) strips `Authorization` and hop-by-hop headers, applies `IUpstreamAuthProvider`, propagates `traceparent`/`X-Correlation-Id`, and streams raw bytes to the upstream provider.
 
-## 3. Troca Atômica de Snapshot
+## 3. Atomic Snapshot Swapping
 
-O `MongoConfigSyncWorker` (`PeriodicTimer` 1–2s) lê `active_config`, verifica mudança de `configVersion`/hash, executa `SnapshotValidator`, pré-calcula tabelas de rotas e cotas locais fora do *hot path* e publica a nova instância imutável via `Interlocked.Exchange`.
+`MongoConfigSyncWorker` (`PeriodicTimer` 1.5s) reads `active_config`, checks for SHA-256 hash changes, runs `SnapshotValidator`, pre-computes route tables, and swaps the immutable `GatewaySnapshot` reference via `Interlocked.Exchange`.

@@ -1,6 +1,6 @@
-# ADR-004: Autenticação de Entrada via JWT Keycloak com Cache JWKS em Memória e Refresh Single-Flight
+# ADR-004: Inbound Keycloak JWT Auth with In-Memory JWKS Cache and Single-Flight Refresh
 
-- **Status:** Aceito
-- **Contexto:** Chamar o endpoint de introspecção do Keycloak a cada requisição adicionaria latência de rede e ponto único de falha no *hot path*.
-- **Decisão:** Clientes obtêm JWTs via `grant_type=client_credentials` (com `Audience Protocol Mapper` emitindo `aud`). O gateway valida assinatura e claims (`iss`, `aud`, `exp`, `nbf`, `azp`) localmente contra o conjunto JWKS em memória (`Volatile.Read` / `Interlocked.Exchange`), com refresh *single-flight* (`Interlocked.CompareExchange`) periódico ou sob demanda quando surgir um `kid` desconhecido.
-- **Consequências:** Validação em microssegundos sem dependência síncrona do Keycloak no *hot path*; se o Keycloak oscilar durante renovação, o JWKS válido anterior permanece ativo.
+- **Status:** Accepted
+- **Context:** Calling Keycloak's token introspection endpoint on every request would add network latency and a single point of failure to the hot path.
+- **Decision:** Callers obtain JWTs via `grant_type=client_credentials` (with an `Audience Protocol Mapper` emitting `aud`). The gateway validates signatures and claims (`iss`, `aud`, `exp`, `nbf`, `azp`) locally against an in-memory JWKS snapshot (`Volatile.Read` / `Interlocked.Exchange`), with single-flight refresh (`Interlocked.CompareExchange`) on a schedule or on-demand (cooldown-protected) when encountering an unknown `kid`.
+- **Consequences:** Sub-millisecond local validation with zero synchronous Keycloak dependency on the hot path; if Keycloak flickers during refresh, the previous valid JWKS remains active.

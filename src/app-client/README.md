@@ -1,13 +1,13 @@
-# Simulador de Clientes (`src/app-client`)
+# Client Load Simulator (`src/app-client`)
 
-Simulador em **NestJS (TypeScript)** que gera carga concorrente para múltiplos serviços (`P1..Pn`) e rotas não categorizadas (`default`), autenticando-se no Keycloak via `client_credentials` e aplicando **retentativa com backoff exponencial + jitter** em respostas `HTTP 429`.
+**NestJS (TypeScript)** simulator generating concurrent traffic across multiple prioritized services (`P1..Pn`) and uncategorized routes (`default`), authenticating with Keycloak via `client_credentials` and applying **exponential backoff + jitter retries** on `HTTP 429`.
 
-## Responsabilidades
-- Obter e reutilizar tokens JWT do Keycloak (`svc-payments-client`, `svc-orders-client`, `svc-customers-client`).
-- Disparar perfis de carga configuráveis (rajadas, disputa de mesma prioridade, retorno de serviço prioritário).
-- Respeitar o header `Retry-After` devolvido pelo gateway ao receber `429 Too Many Requests`.
+## Responsibilities
+- Acquire and cache Keycloak JWTs (`svc-payments-client`, `svc-orders-client`, `svc-customers-client`).
+- Generate configurable concurrent load profiles with bounded in-flight concurrency.
+- Respect the `Retry-After` header returned by the gateway on `429 Too Many Requests`.
 
-## Execução Isolada
+## Standalone Execution
 
 ```bash
 cd src/app-client

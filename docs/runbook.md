@@ -1,8 +1,8 @@
-# Runbook Operacional — `upstream-tps-gateway`
+# Operational Runbook — `upstream-tps-gateway`
 
-## 1. Alteração Dinâmica de Prioridades e Rotas pelo PM (MongoDB)
+## 1. Dynamic Priority & Route Updates by PM (MongoDB)
 
-Para alterar a configuração em tempo real sem reiniciar o gateway:
+Update configuration at runtime without restarting the gateway:
 
 ```bash
 docker exec -it gw-mongodb mongosh gateway_db --eval '
@@ -22,37 +22,37 @@ docker exec -it gw-mongodb mongosh gateway_db --eval '
 '
 ```
 
-Valide a convergência consultando `GET /_internal/status` (com token de `svc-readonly-ops`) ou a chave Redis `gw:status:global`. Se `sum(baseTps) > globalMaxTps`, o gateway rejeitará a versão e preencherá `lastValidationError`.
+Verify convergence via `GET /_internal/status` (using a `svc-readonly-ops` token) or Redis key `gw:status:global`. If `sum(baseTps) > globalMaxTps`, the gateway rejects the version and populates `lastValidationError`.
 
 ---
 
-## 2. Simulação de Incidentes
+## 2. Incident Simulation
 
-### Queda do Redis
+### Redis Outage
 ```bash
 make chaos-redis
-# Verifique gw.redis.cb.state == 1 (Open) em /metrics
-# O fornecedor continua recebendo <= 25 TPS via FastCircularWindowLimiter
+# Verify gw.redis.cb.state == 1 (Open) at /metrics
+# Upstream provider continues receiving <= 25 TPS via FastCircularWindowLimiter
 make chaos-redis-recover
-# Aguarde HalfOpen -> Closed + cooldown de 1.000 ms
+# Wait for HalfOpen -> Closed + 1,000 ms anti-split-brain cooldown
 ```
 
-### Queda do MongoDB
+### MongoDB Outage
 ```bash
 docker compose stop mongodb
-# O gateway mantém o último snapshot válido e continua atendendo normalmente
+# Gateway keeps serving traffic using the last valid snapshot
 docker compose start mongodb
 ```
 
 ---
 
-## 3. Diagnóstico Rápido de Códigos HTTP
+## 3. HTTP Status Diagnostics
 
-| Sintoma | Causa Provável | Como Confirmar |
+| Symptom | Likely Cause | How to Confirm |
 | :--- | :--- | :--- |
-| **`401 Unauthorized`** | Token ausente, expirado ou `aud`/`iss` inválido | Verificar `gw.auth.failures.total` em `/metrics` e claims do JWT |
-| **`403 Forbidden`** | `client_id` (`azp`) fora de `allowedClientIds` da lane | Inspecionar `allowedClientIds` em `GET /_internal/snapshot` |
-| **`429` (`X-Gateway-Decision: rate_limited_redis`)** | Cota própria + sobra global esgotadas no Redis | Normal sob excesso de carga; cliente deve aplicar retry com `Retry-After` |
-| **`429` (`X-Gateway-Decision: rate_limited_local`)** | Redis em circuito `Open`; limite local da réplica atingido | Verificar saúde do Redis e `gw.redis.cb.state` |
-| **`429` (`X-Gateway-Decision: upstream_passthru`)** | O próprio `fornecedor` retornou `429` | Aciona AIMD no gateway; verificar `safetyMarginTps` e `replicaCount` |
-| **`503` (`X-Gateway-Decision: lane_disabled`)** | Kill-switch (`enabled: false`) ativo na lane | Verificar configuração da lane no MongoDB |
+| **`401 Unauthorized`** | Missing, expired, or invalid `aud`/`iss` JWT | Check `gw.auth.failures.total` at `/metrics` and JWT claims |
+| **`403 Forbidden`** | `client_id` (`azp`) not in lane's `allowedClientIds` | Inspect `allowedClientIds` via `GET /_internal/snapshot` |
+| **`429` (`X-Gateway-Decision: rate_limited_redis`)** | Own quota + idle slack exhausted in Redis | Normal under burst; caller should retry using `Retry-After` |
+| **`429` (`X-Gateway-Decision: rate_limited_local`)** | Redis circuit `Open`; instance local cap reached | Check Redis health and `gw.redis.cb.state` |
+| **`429` (`X-Gateway-Decision: upstream_passthru`)** | Upstream provider itself returned `429` | Triggers AIMD backoff; check `safetyMarginTps` and `replicaCount` |
+| **`503` (`X-Gateway-Decision: lane_disabled`)** | Operational kill-switch (`enabled: false`) active | Inspect lane configuration in MongoDB |

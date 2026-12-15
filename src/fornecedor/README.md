@@ -1,14 +1,14 @@
-# Simulador do Fornecedor Externo (`src/fornecedor`)
+# External Provider Simulator (`src/fornecedor`)
 
-Simulador minimalista em **NestJS (TypeScript)** que representa o fornecedor externo (`provider-service`) com limite global estrito de **25 TPS** em janela deslizante de `1.000 ms`.
+Minimalist **NestJS (TypeScript)** simulator representing the external upstream provider (`provider-service`) with a strict global **25 TPS** ceiling over a `1,000 ms` sliding window.
 
-## Responsabilidades
-- Aplicar janela deslizante exata de `UPSTREAM_MAX_TPS` (padrão `25`) sobre `WINDOW_MS` (padrão `1000`).
-- Retornar `HTTP 429 Too Many Requests` (com `Retry-After` e `X-RateLimit-Remaining: 0`) caso qualquer janela de `1.000 ms` receba mais de 25 requisições.
-- Retornar `200 OK` para rotas conhecidas (`/api/v1/payments`, `/api/v1/orders`, `/api/v1/customers`, `/api/v1/notifications`) e `404 Not Found` para rotas desconhecidas.
-- Expor `/metrics` (e `POST /metrics/reset`) fora da janela de TPS para comprovar nos testes E2E que `maxObservedWindowCount <= 25`.
+## Responsibilities
+- Enforce an exact sliding window of `UPSTREAM_MAX_TPS` (default `25`) over `WINDOW_MS` (default `1000`).
+- Return `HTTP 429 Too Many Requests` (with `Retry-After` and `X-RateLimit-Remaining: 0`) whenever any `1,000 ms` window exceeds 25 requests.
+- Return `200 OK` for known routes (`/api/v1/payments`, `/api/v1/orders`, `/api/v1/customers`, `/api/v1/notifications`) and `404 Not Found` for unknown routes.
+- Expose `/metrics` (and `POST /metrics/reset`) outside the TPS window to prove in E2E tests that `maxObservedWindowCount <= 25`.
 
-## Execução Isolada
+## Standalone Execution
 
 ```bash
 cd src/fornecedor
@@ -17,9 +17,9 @@ npm run build
 npm start
 ```
 
-## Variáveis de Ambiente
-| Variável | Padrão | Descrição |
+## Environment Variables
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `3001` | Porta HTTP do simulador |
-| `UPSTREAM_MAX_TPS` | `25` | Teto global estrito por janela |
-| `WINDOW_MS` | `1000` | Tamanho da janela deslizante em milissegundos |
+| `PORT` | `3001` | HTTP listening port |
+| `UPSTREAM_MAX_TPS` | `25` | Strict global TPS ceiling per window |
+| `WINDOW_MS` | `1000` | Sliding window duration in milliseconds |

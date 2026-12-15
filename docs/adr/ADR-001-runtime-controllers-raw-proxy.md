@@ -1,9 +1,9 @@
-# ADR-001: .NET 10 JIT com ControllerBase + Swagger e Proxy Bruto via YARP (`IHttpForwarder`)
+# ADR-001: .NET 10 JIT with ControllerBase + Swagger and Raw Stream Proxy via YARP (`IHttpForwarder`)
 
-- **Status:** Aceito
-- **Contexto:** O gateway precisa de latência previsível, baixa alocação no *hot path*, compatibilidade total com Swagger/OpenAPI no padrão corporativo (`ControllerBase`) e repasse transparente de payloads arbitrários (JSON/XML/binário) sem desserialização.
-- **Decisão:** Adotar **.NET 10 (JIT padrão, sem Native AOT)** utilizando `ControllerBase` + `Swashbuckle` e encaminhamento via `Yarp.ReverseProxy` (`IHttpForwarder`) sobre `SocketsHttpHandler` (`AllowAutoRedirect = false`, `AutomaticDecompression = None`).
-- **Alternativas Consideradas:**
-  - *Native AOT + Minimal APIs:* Aumenta complexidade de reflexão para drivers corporativos (MongoDB/OpenTelemetry/Swagger) sem ganho necessário para 25–1000+ TPS.
-  - *HttpClient manual com leitura de body:* Gera alocações extras em `byte[]`/strings e risco de desserialização acidental.
-- **Consequências:** Throughput elevado com zero desserialização de payload e documentação Swagger nativa.
+- **Status:** Accepted
+- **Context:** The gateway requires predictable latency, minimal hot-path allocations, full corporate Swagger/OpenAPI compatibility (`ControllerBase`), and transparent forwarding of arbitrary payloads (JSON/XML/binary) without deserialization.
+- **Decision:** Adopt **.NET 10 (standard JIT, without Native AOT)** using `ControllerBase` + `Swashbuckle` and forwarding via `Yarp.ReverseProxy` (`IHttpForwarder`) over `SocketsHttpHandler` (`AllowAutoRedirect = false`, `AutomaticDecompression = None`).
+- **Alternatives Considered:**
+  - *Native AOT + Minimal APIs:* Increases reflection complexity for corporate drivers (MongoDB/OpenTelemetry/Swagger) without meaningful benefit for 25–1000+ TPS.
+  - *Manual HttpClient with body buffering:* Introduces extra `byte[]`/string allocations and risk of accidental payload deserialization.
+- **Consequences:** High throughput with zero payload deserialization and native Swagger documentation.

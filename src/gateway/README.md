@@ -1,21 +1,22 @@
-# Gateway de Controle de TPS (`src/gateway`)
+# TPS Control Gateway (`src/gateway`)
 
-Implementação em **.NET 10 (JIT padrão, sem Native AOT)** seguindo **Arquitetura Hexagonal (Ports & Adapters)** com `ControllerBase` + Swagger e proxy de fluxo bruto via `Yarp.ReverseProxy` (`IHttpForwarder`).
+Implemented in **.NET 10 (standard JIT, no Native AOT)** following **Hexagonal Architecture (Ports & Adapters)** with `ControllerBase` + Swagger and raw stream proxying via `Yarp.ReverseProxy` (`IHttpForwarder`).
 
-## Estrutura de Camadas
+## Layer Structure
 
-- **`Gateway.Domain`**: Regras puras de domínio (entidades de snapshot, `SnapshotValidator`, `RouteMatcher`, `LocalQuotaCalculator`, decisões de cota). Zero dependências externas.
-- **`Gateway.Application`**: Casos de uso e Ports (`IRateLimiter`, `ISnapshotProvider`, `ITokenValidator`, `IUpstreamAuthProvider`, `IStatusPublisher`, `IGatewayTelemetry`).
-- **`Gateway.Infrastructure`**: Adaptadores concretos (Redis Lua `EVALSHA`, `MongoConfigSyncWorker`, `LockFreeCircuitBreaker`, `FastCircularWindowLimiter`, `AimdCeilingController`, `InboundJwtAuthValidator` com cache JWKS *single-flight*, `RedisStatusPublisher`, `GatewayTelemetry`).
-- **`Gateway.Api`**: `ControllerBase` catch-all + YARP `IHttpForwarder`, Swagger/OpenAPI, `/health/live`, `/health/ready`, `/metrics` e `/_internal/*`.
+- **`Gateway.Domain`**: Pure domain rules (snapshot models, `SnapshotValidator`, `RouteMatcher`, `LocalQuotaCalculator`, quota decisions). Zero external dependencies.
+- **`Gateway.Application`**: Use cases and ports (`IRateLimiter`, `ISnapshotProvider`, `ITokenValidator`, `IUpstreamAuthProvider`, `IAimdController`, `IReplicaDiscovery`, `IGatewayTelemetry`).
+- **`Gateway.Infrastructure`**: Concrete adapters (Redis Lua `EVALSHA`, `MongoConfigSyncWorker`, `LockFreeCircuitBreaker`, `FastCircularWindowLimiter`, `AimdCeilingController`, `InboundJwtAuthValidator` with single-flight JWKS cache, `RedisStatusPublisher`, `GatewayTelemetry`).
+- **`Gateway.Api`**: Catch-all `ControllerBase` + YARP `IHttpForwarder`, Swagger/OpenAPI, `/health/live`, `/health/ready`, `/metrics`, and `/_internal/*`.
+- **`Gateway.UnitTests`**: xUnit unit test suite including `GC.GetAllocatedBytesForCurrentThread()` hot-path allocation assertions.
 
-## Regras do *Hot Path*
-1. Zero leituras síncronas no MongoDB ou chamadas síncronas ao Keycloak durante requisições.
-2. Zero escrita em disco no *hot path*.
-3. Payload tratado como stream/buffer bruto sem desserialização JSON/XML.
-4. Orçamento de alocação validado via `GC.GetAllocatedBytesForCurrentThread()` nos testes unitários.
+## Hot Path Rules
+1. Zero synchronous MongoDB or Keycloak calls during request processing.
+2. Zero disk writes in the hot path.
+3. Payloads forwarded as raw streams/buffers without JSON/XML deserialization.
+4. Allocation budgets verified via `GC.GetAllocatedBytesForCurrentThread()` in unit tests.
 
-## Execução Isolada
+## Standalone Execution
 
 ```bash
 dotnet build Gateway.slnx
