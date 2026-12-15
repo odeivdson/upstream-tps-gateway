@@ -1,0 +1,132 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    container_name: gw-keycloak
+    command: start-dev --import-realm --health-enabled=true
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HTTP_PORT: 8080
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./seed/keycloak-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000; echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3; grep -q '200 OK' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    networks:
+      - gw-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: gw-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly no --save ""
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - gw-net
+
+  mongodb:
+    image: mongo:7
+    container_name: gw-mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: gateway_db
+    volumes:
+      - ./seed/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - gw-net
+
+  fornecedor:
+    build:
+      context: ./src/fornecedor
+      dockerfile: Dockerfile
+    container_name: gw-fornecedor
+    environment:
+      PORT: 3001
+      UPSTREAM_MAX_TPS: 25
+      WINDOW_MS: 1000
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - gw-net
+
+  gateway:
+    build:
+      context: ./src/gateway
+      dockerfile: Gateway.Api/Dockerfile
+    container_name: gw-gateway
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      ASPNETCORE_ENVIRONMENT: Development
+      GATEWAY_INSTANCE_ID: gw-replica-1
+      GATEWAY_REPLICA_COUNT: 1
+      UPSTREAM_BASE_URL: http://fornecedor:3001
+      REDIS_CONNECTION: redis:6379,abortConnect=false,connectTimeout=500,syncTimeout=25,asyncTimeout=25
+      MONGODB_CONNECTION: mongodb://mongodb:27017
+      MONGODB_DATABASE: gateway_db
+      MONGODB_CONFIG_COLLECTION: gateway_configs
+      KEYCLOAK_ISSUER: http://keycloak:8080/realms/gateway-realm
+      KEYCLOAK_VALID_ISSUERS: http://keycloak:8080/realms/gateway-realm,http://localhost:8080/realms/gateway-realm
+      KEYCLOAK_JWKS_URL: http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/certs
+      KEYCLOAK_AUDIENCE: upstream-tps-gateway
+      SAFETY_MARGIN_TPS: 0
+    ports:
+      - "5000:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      fornecedor:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/live || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - gw-net
+
+  app-client:
+    build:
+      context: ./src/app-client
+      dockerfile: Dockerfile
+    container_name: gw-app-client
+    profiles:
+      - sim
+    environment:
+      GATEWAY_BASE_URL: http://gateway:8080
+      KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/token
+    depends_on:
+      gateway:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    networks:
+      - gw-net
+
+networks:
+  gw-net:
+    driver: bridge

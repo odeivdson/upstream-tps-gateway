@@ -1,0 +1,36 @@
+.PHONY: up up-infra down build logs test-unit test-e2e load-sim chaos-redis chaos-redis-recover clean
+
+up: ## Sobe todo o ecossistema (Keycloak, Redis, MongoDB, Fornecedor e Gateway)
+	docker compose up --build -d
+
+up-infra: ## Sobe apenas infraestrutura e fornecedor para desenvolvimento local do Gateway
+	docker compose up --build -d keycloak redis mongodb fornecedor
+
+down: ## Para e remove os containers e volumes temporarios
+	docker compose down -v
+
+build: ## Compila a solution .NET e os projetos NestJS
+	dotnet build upstream-tps-gateway.slnx
+	cd src/fornecedor && npm run build
+	cd src/app-client && npm run build
+
+logs: ## Acompanha os logs do gateway e do fornecedor
+	docker compose logs -f gateway fornecedor
+
+test-unit: ## Executa testes unitarios xUnit (dominio, hot path, resiliencia)
+	dotnet test tests/Gateway.UnitTests/Gateway.UnitTests.csproj --verbosity normal
+
+test-e2e: ## Executa suite E2E completa (xUnit + NBomber)
+	dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj --verbosity normal
+
+load-sim: ## Executa o simulador app-client em perfil de carga
+	docker compose --profile sim up --build app-client
+
+chaos-redis: ## Simula queda abrupta do Redis para validar circuit breaker e limitador circular local
+	docker compose stop redis
+
+chaos-redis-recover: ## Restaura o Redis para validar recuperacao HalfOpen -> Closed com cooldown
+	docker compose start redis
+
+clean: ## Limpa artefatos de build .NET
+	dotnet clean upstream-tps-gateway.slnx

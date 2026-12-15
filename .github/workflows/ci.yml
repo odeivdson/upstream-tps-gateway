@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore & Build .NET Solution
+        run: dotnet build upstream-tps-gateway.slnx --configuration Release
+
+      - name: Run Unit Tests
+        run: dotnet test tests/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --verbosity normal
+
+      - name: Build Fornecedor (NestJS)
+        working-directory: src/fornecedor
+        run: npm ci && npm run build
+
+      - name: Build App-Client (NestJS)
+        working-directory: src/app-client
+        run: npm ci && npm run build

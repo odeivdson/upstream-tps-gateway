@@ -1,0 +1,23 @@
+# .NET
+bin/
+obj/
+publish/
+TestResults/
+reports/
+
+# Secrets / Env
+.env
+.env.*
+
+# Node.js / TypeScript
+node_modules/
+dist/
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

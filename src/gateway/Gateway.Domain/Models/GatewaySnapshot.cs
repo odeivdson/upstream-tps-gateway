@@ -1,0 +1,52 @@
+using Gateway.Domain.Routing;
+
+namespace Gateway.Domain.Models;
+
+/// <summary>
+/// Snapshot imutavel e validado da configuracao do gateway.
+/// Publicado atomicamente via Interlocked.Exchange e lido no hot path via Volatile.Read.
+/// </summary>
+public sealed class GatewaySnapshot
+{
+    public long ConfigVersion { get; }
+    public string ConfigHash { get; }
+    public int GlobalMaxTps { get; }
+    public int SafetyMarginTps { get; }
+    public DateTimeOffset LoadedAtUtc { get; }
+    public IReadOnlyList<LaneConfig> Lanes { get; }
+    public IReadOnlyDictionary<string, LaneConfig> LanesById { get; }
+    public LaneConfig DefaultLane { get; }
+    public RouteMatcher RouteMatcher { get; }
+
+    public GatewaySnapshot(
+        long configVersion,
+        string configHash,
+        int globalMaxTps,
+        int safetyMarginTps,
+        DateTimeOffset loadedAtUtc,
+        IReadOnlyList<LaneConfig> lanes,
+        RouteMatcher routeMatcher)
+    {
+        ConfigVersion = configVersion;
+        ConfigHash = configHash;
+        GlobalMaxTps = globalMaxTps;
+        SafetyMarginTps = safetyMarginTps;
+        LoadedAtUtc = loadedAtUtc;
+        Lanes = lanes;
+        RouteMatcher = routeMatcher;
+
+        var dict = new Dictionary<string, LaneConfig>(lanes.Count, StringComparer.OrdinalIgnoreCase);
+        LaneConfig? defaultLane = null;
+        foreach (var lane in lanes)
+        {
+            dict[lane.Id] = lane;
+            if (string.Equals(lane.Id, LaneConfig.DefaultLaneId, StringComparison.OrdinalIgnoreCase))
+            {
+                defaultLane = lane;
+            }
+        }
+
+        LanesById = dict;
+        DefaultLane = defaultLane ?? throw new ArgumentException("Snapshot must contain a 'default' lane.", nameof(lanes));
+    }
+}
