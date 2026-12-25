@@ -206,7 +206,10 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
             UseShellExecute = false
         };
         using var proc = Process.Start(psi)!;
-        await proc.WaitForExitAsync();
+        // Drena stdout/stderr em paralelo antes de WaitForExitAsync para evitar deadlock de pipe
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync());
         return proc.ExitCode;
     }
 }

@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ main, master ]
@@ -25,8 +28,11 @@ jobs:
       - name: Restore & Build .NET Solution
         run: dotnet build src/gateway/Gateway.slnx --configuration Release
 
-      - name: Run Unit Tests
-        run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --verbosity normal
+      - name: Run Unit Tests with Coverage
+        run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --verbosity normal
+
+      - name: Check Vulnerable .NET Packages
+        run: dotnet list src/gateway/Gateway.slnx package --vulnerable --include-transitive
 
       - name: Build Fornecedor (NestJS)
         working-directory: src/fornecedor

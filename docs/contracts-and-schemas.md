@@ -53,9 +53,14 @@ On any rejection, the gateway keeps the last valid snapshot active and exposes `
 
 | Key | Type / TTL | Payload |
 | :--- | :--- | :--- |
-| `gw:status:global` | JSON String (TTL `5s`) | `globalMaxTps`, `effectiveGlobalMaxTps`, `activeConfigVersion`, `lastRejectedVersion`, `lastValidationError`, `circuitBreakerState`, `activeReplicas`, `updatedAtUtc` |
+| `gw:status:global` | JSON String (TTL `5s`) | `instanceId`, `globalMaxTps`, `effectiveGlobalMaxTps`, `activeConfigVersion`, `lastRejectedVersion`, `lastValidationError`, `circuitBreakerState`, `activeReplicas`, `updatedAtUtc` |
+| `gw:status:instances:{id}` | JSON String (TTL `5s`) | Per-instance diagnostic snapshot avoiding multi-replica overwrite |
 | `gw:status:lanes` | JSON String (TTL `5s`) | Per-lane list: `laneId`, `baseTps`, `priority`, `enabled`, `enforcementMode`, `current1sTps`, `borrowedTps` |
 | `gw:instances:{id}` | String (TTL `3s`) | Instance heartbeat for dynamic `replicaCount` discovery |
+| `gw:instances:index` | Set (TTL `5m`) | Index of active gateway instance IDs |
+| `gw:win:global` | Sorted Set (TTL `3s`) | Global `1,000 ms` sliding window timestamps (`nowMs:laneId:seq`) |
+| `gw:win:lane:{id}` | Sorted Set (TTL `3s`) | Per-lane `1,000 ms` sliding window timestamps |
+| `gw:demand:priorities` | Sorted Set (TTL `3s`) | Active priority demand tracking for `headroomTps` reservation |
 
 ---
 
@@ -65,12 +70,12 @@ All metrics use stack-allocated `TagList` (zero-alloc) and are exported at `/met
 
 | Metric | Type | Primary Tags | Description |
 | :--- | :--- | :--- | :--- |
-| `gw.requests.total` | Counter | `lane`, `status`, `decision_source` | Total requests (`rate_limited_redis`, `rate_limited_local`, `upstream_passthru`, `would_rate_limit`, `lane_disabled`) |
+| `gw.requests.total` | Counter | `lane`, `status`, `decision_source` | Total requests (`rate_limited_redis`, `rate_limited_local`, `upstream_passthru`, `upstream_error`, `would_rate_limit`, `lane_disabled`, `invalid_path`, `operational_blocked`, `method_not_allowed`, `jwks_not_loaded`, `snapshot_not_loaded`) |
 | `gw.quota.borrowed.total` | Counter | `lane` | Requests admitted via idle capacity borrowing |
 | `gw.redis.cb.state` | ObservableGauge | — | Circuit breaker state (`0=Closed`, `1=Open`, `2=HalfOpen`) |
 | `gw.auth.failures.total` | Counter | `reason` | Authentication (`401`) or lane authorization (`403`) failures |
 | `gw.snapshot.reload.failures` | Counter | `reason` | MongoDB poll or snapshot validation failures |
 | `gw.aimd.effective_max_tps` | ObservableGauge | — | Current effective global ceiling after AIMD adjustment |
 | `gw.upstream.ratelimit.remaining` | Histogram | `lane` | Observed `X-RateLimit-Remaining` header from upstream |
-| `gw.request.duration.ms` | Histogram | `lane`, `status` | End-to-end gateway request latency (ms) |
-| `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Upstream call duration (ms) |
+| `gw.request.duration.ms` | Histogram | `lane`, `status`, `decision_source` | End-to-end gateway request latency (ms, explicit sub-5ms buckets) |
+| `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Upstream call duration (ms, explicit sub-5ms buckets) |
