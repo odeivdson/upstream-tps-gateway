@@ -60,27 +60,40 @@ public sealed class ResilientRateLimiter : IRateLimiter
 
         if (_circuitBreaker.TryEnter(out var isProbe))
         {
+            var probeSettled = false;
             try
             {
-                var decision = await _redisLimiter.TryAcquireAsync(lane, effectiveGlobalMax, cancellationToken);
+                // Sondagem HalfOpen usa CancellationToken.None para impedir que cancelamento do cliente
+                // aborte a probe antes da resposta do Redis (protegida pelo timeout curto do StackExchange.Redis).
+                var evalCt = isProbe ? CancellationToken.None : cancellationToken;
+                var decision = await _redisLimiter.TryAcquireAsync(lane, effectiveGlobalMax, evalCt);
                 _circuitBreaker.RecordSuccess(isProbe);
+                probeSettled = true;
 
-                if (decision.Kind == QuotaDecisionKind.AllowedBorrowed)
+                if (decision.Kind == QuotaDecisionKind.AllowedBorrowed && lane.EnforcementMode != EnforcementMode.Shadow)
                 {
                     _telemetry.RecordBorrowedQuota(lane.Id);
                 }
 
                 return ApplyEnforcementMode(lane, decision);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !isProbe)
             {
                 throw;
             }
             catch
             {
                 _circuitBreaker.RecordFailure(isProbe);
+                probeSettled = true;
                 // Fallback imediato para o limitador circular local sem alocar
                 return ApplyEnforcementMode(lane, EvaluateLocal(snapshot, lane, effectiveGlobalMax));
+            }
+            finally
+            {
+                if (isProbe && !probeSettled)
+                {
+                    _circuitBreaker.ReleaseHalfOpenProbe();
+                }
             }
         }
 
@@ -95,21 +108,53 @@ public sealed class ResilientRateLimiter : IRateLimiter
 
         if (!table.Limiters.TryGetValue(lane.Id, out var limiter))
         {
-            return new QuotaDecision(false, QuotaDecisionKind.DeniedLocalLimit, 0, 1, "rate_limited_local");
+            return new QuotaDecision(false, QuotaDecisionKind.DeniedLocalLimit, 0, 1, "rate_limited_local", 1000);
+        }
+
+        // Modo Shadow nao consome slots do InstanceLimiter global para nao causar starvation em lanes Enforce
+        if (lane.EnforcementMode == EnforcementMode.Shadow)
+        {
+            if (limiter.TryAcquire())
+            {
+                return new QuotaDecision(true, QuotaDecisionKind.AllowedOwn, 1, 0, "upstream_passthru", 0);
+            }
+
+            return new QuotaDecision(
+                false,
+                QuotaDecisionKind.DeniedLocalLimit,
+                0,
+                limiter.RetryAfterSeconds,
+                "rate_limited_local",
+                limiter.GetRetryAfterMs());
+        }
+
+        // Ordem correta: valida primeiro o limiter da lane para impedir que requisicoes rejeitadas
+        // de uma lane de baixa prioridade (ex.: default) queimem slots do InstanceLimiter global e
+        // causem starvation em lanes criticas (ex.: payments P1).
+        if (!limiter.TryAcquire())
+        {
+            return new QuotaDecision(
+                false,
+                QuotaDecisionKind.DeniedLocalLimit,
+                0,
+                limiter.RetryAfterSeconds,
+                "rate_limited_local",
+                limiter.GetRetryAfterMs());
         }
 
         // Teto global da instancia impede que lanes fracionadas somadas ultrapassem instanceMaxTps
         if (!table.InstanceLimiter.TryAcquire())
         {
-            return new QuotaDecision(false, QuotaDecisionKind.DeniedLocalLimit, 0, table.InstanceLimiter.RetryAfterSeconds, "rate_limited_local");
+            return new QuotaDecision(
+                false,
+                QuotaDecisionKind.DeniedLocalLimit,
+                0,
+                table.InstanceLimiter.RetryAfterSeconds,
+                "rate_limited_local",
+                table.InstanceLimiter.GetRetryAfterMs());
         }
 
-        if (limiter.TryAcquire())
-        {
-            return new QuotaDecision(true, QuotaDecisionKind.AllowedOwn, 1, 0, "upstream_passthru");
-        }
-
-        return new QuotaDecision(false, QuotaDecisionKind.DeniedLocalLimit, 0, limiter.RetryAfterSeconds, "rate_limited_local");
+        return new QuotaDecision(true, QuotaDecisionKind.AllowedOwn, 1, 0, "upstream_passthru", 0);
     }
 
     private static QuotaDecision ApplyEnforcementMode(LaneConfig lane, QuotaDecision decision)
@@ -123,7 +168,8 @@ public sealed class ResilientRateLimiter : IRateLimiter
                 Kind: QuotaDecisionKind.ShadowWouldRateLimit,
                 RemainingInWindow: decision.RemainingInWindow,
                 RetryAfterSeconds: 0,
-                DecisionHeaderValue: "would_rate_limit");
+                DecisionHeaderValue: "would_rate_limit",
+                RetryAfterMs: 0);
         }
 
         return decision;
@@ -137,6 +183,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
         var current = Volatile.Read(ref _cachedLocalTable);
         if (current is not null &&
             current.ConfigVersion == snapshot.ConfigVersion &&
+            string.Equals(current.ConfigHash, snapshot.ConfigHash, StringComparison.Ordinal) &&
             current.EffectiveGlobalMax == effectiveGlobalMax &&
             current.ReplicaCount == replicaCount)
         {
@@ -148,6 +195,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
             current = Volatile.Read(ref _cachedLocalTable);
             if (current is not null &&
                 current.ConfigVersion == snapshot.ConfigVersion &&
+                string.Equals(current.ConfigHash, snapshot.ConfigHash, StringComparison.Ordinal) &&
                 current.EffectiveGlobalMax == effectiveGlobalMax &&
                 current.ReplicaCount == replicaCount)
             {
@@ -155,16 +203,32 @@ public sealed class ResilientRateLimiter : IRateLimiter
             }
 
             var instanceMaxTps = Math.Max(1, effectiveGlobalMax / Math.Max(1, replicaCount));
-            var instanceLimiter = new FastCircularWindowLimiter(instanceMaxTps, LocalQuotaCalculator.StandardWindowMs);
+            // Reaproveita o limiter existente caso a capacidade/janela nao tenha mudado
+            // para nao zerar timestamps da janela ativa de 1 segundo durante ajustes de AIMD/config.
+            var instanceLimiter = current?.InstanceLimiter is not null &&
+                                  current.InstanceLimiter.Capacity == instanceMaxTps &&
+                                  current.InstanceLimiter.WindowMs == LocalQuotaCalculator.StandardWindowMs
+                ? current.InstanceLimiter
+                : new FastCircularWindowLimiter(instanceMaxTps, LocalQuotaCalculator.StandardWindowMs);
 
             var quotas = LocalQuotaCalculator.Calculate(snapshot, effectiveGlobalMax, replicaCount);
             var limiters = new Dictionary<string, FastCircularWindowLimiter>(quotas.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var (laneId, q) in quotas)
             {
-                limiters[laneId] = new FastCircularWindowLimiter(q.Capacity, q.WindowMs);
+                if (current?.Limiters is not null &&
+                    current.Limiters.TryGetValue(laneId, out var existing) &&
+                    existing.Capacity == q.Capacity &&
+                    existing.WindowMs == q.WindowMs)
+                {
+                    limiters[laneId] = existing;
+                }
+                else
+                {
+                    limiters[laneId] = new FastCircularWindowLimiter(q.Capacity, q.WindowMs);
+                }
             }
 
-            var next = new LocalLimiterTable(snapshot.ConfigVersion, effectiveGlobalMax, replicaCount, instanceLimiter, limiters);
+            var next = new LocalLimiterTable(snapshot.ConfigVersion, snapshot.ConfigHash, effectiveGlobalMax, replicaCount, instanceLimiter, limiters);
             Volatile.Write(ref _cachedLocalTable, next);
             return next;
         }
@@ -172,6 +236,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
 
     private sealed record LocalLimiterTable(
         long ConfigVersion,
+        string ConfigHash,
         int EffectiveGlobalMax,
         int ReplicaCount,
         FastCircularWindowLimiter InstanceLimiter,

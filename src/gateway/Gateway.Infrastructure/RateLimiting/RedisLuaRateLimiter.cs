@@ -54,7 +54,8 @@ public sealed class RedisLuaRateLimiter
             lane.Priority,
             lane.Enabled ? "1" : "0",
             _headroomTps,
-            seq
+            seq,
+            lane.EnforcementMode == EnforcementMode.Shadow ? "1" : "0"
         };
 
         RedisResult result;
@@ -87,6 +88,7 @@ public sealed class RedisLuaRateLimiter
         var code = rawResult[1].ToString();
         var remaining = (int)rawResult[2];
         var retryAfter = (int)rawResult[3];
+        var retryAfterMs = rawResult.Length >= 5 ? (int)rawResult[4] : retryAfter * 1000;
 
         var kind = code switch
         {
@@ -103,12 +105,35 @@ public sealed class RedisLuaRateLimiter
             _ => "upstream_passthru"
         };
 
-        return new QuotaDecision(allowed, kind, remaining, retryAfter, header);
+        return new QuotaDecision(allowed, kind, remaining, retryAfter, header, retryAfterMs);
     }
 
     private async Task<byte[]> LoadScriptAsync()
     {
         var endpoints = _redis.GetEndPoints();
+        IServer? fallback = null;
+        foreach (var ep in endpoints)
+        {
+            var candidate = _redis.GetServer(ep);
+            if (!candidate.IsConnected)
+                continue;
+
+            fallback ??= candidate;
+            if (!candidate.IsReplica)
+            {
+                var loadedPrimary = await candidate.ScriptLoadAsync(_luaSource);
+                Interlocked.Exchange(ref _scriptSha1, loadedPrimary);
+                return loadedPrimary;
+            }
+        }
+
+        if (fallback is not null)
+        {
+            var loaded = await fallback.ScriptLoadAsync(_luaSource);
+            Interlocked.Exchange(ref _scriptSha1, loaded);
+            return loaded;
+        }
+
         if (endpoints.Length > 0)
         {
             var server = _redis.GetServer(endpoints[0]);
@@ -116,6 +141,7 @@ public sealed class RedisLuaRateLimiter
             Interlocked.Exchange(ref _scriptSha1, loaded);
             return loaded;
         }
+
         throw new InvalidOperationException("No Redis endpoints available to load Lua script.");
     }
 

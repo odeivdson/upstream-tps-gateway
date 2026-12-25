@@ -11,15 +11,24 @@ public sealed class AimdCeilingController : IAimdController
 {
     private readonly int _recoverySuccessThreshold;
     private readonly int _maxReductionTps;
+    private readonly long _decreaseCooldownMs;
+    private readonly Func<long> _tickProvider;
     private int _reductionTps;
-    private int _consecutiveNon429;
+    private int _consecutiveHealthy;
     private int _lastConfiguredGlobalMax = 25;
     private int _lastSafetyMargin;
+    private long _lastDecreaseTick = long.MinValue;
 
-    public AimdCeilingController(int recoverySuccessThreshold = 50, int maxReductionTps = 10)
+    public AimdCeilingController(
+        int recoverySuccessThreshold = 50,
+        int maxReductionTps = 10,
+        long decreaseCooldownMs = 0,
+        Func<long>? tickProvider = null)
     {
         _recoverySuccessThreshold = Math.Max(1, recoverySuccessThreshold);
         _maxReductionTps = Math.Max(1, maxReductionTps);
+        _decreaseCooldownMs = Math.Max(0, decreaseCooldownMs);
+        _tickProvider = tickProvider ?? (() => Environment.TickCount64);
     }
 
     public int CurrentReductionTps => Volatile.Read(ref _reductionTps);
@@ -46,7 +55,23 @@ public sealed class AimdCeilingController : IAimdController
     {
         if (statusCode == 429)
         {
-            Volatile.Write(ref _consecutiveNon429, 0);
+            Volatile.Write(ref _consecutiveHealthy, 0);
+
+            if (_decreaseCooldownMs > 0)
+            {
+                var now = _tickProvider();
+                var last = Volatile.Read(ref _lastDecreaseTick);
+                if (last != long.MinValue && (now - last) < _decreaseCooldownMs)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _lastDecreaseTick, now, last) != last)
+                {
+                    return;
+                }
+            }
+
             // Multiplicative/step decrease protegido contra overflow
             int current, next;
             do
@@ -57,15 +82,16 @@ public sealed class AimdCeilingController : IAimdController
             return;
         }
 
-        if (statusCode is >= 200 and < 500)
+        // Apenas respostas 2xx/3xx indicam saude real do upstream (nao contar 400/404 ou 5xx)
+        if (statusCode is >= 200 and < 400)
         {
             var currentReduction = Volatile.Read(ref _reductionTps);
             if (currentReduction <= 0)
                 return;
 
-            var streak = Interlocked.Increment(ref _consecutiveNon429);
+            var streak = Interlocked.Increment(ref _consecutiveHealthy);
             if (streak >= _recoverySuccessThreshold &&
-                Interlocked.CompareExchange(ref _consecutiveNon429, 0, streak) == streak)
+                Interlocked.CompareExchange(ref _consecutiveHealthy, 0, streak) == streak)
             {
                 // Additive increase (reduz a penalidade em 1 TPS)
                 int current, next;

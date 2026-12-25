@@ -34,4 +34,5 @@ public readonly record struct QuotaDecision(
     QuotaDecisionKind Kind,
     int RemainingInWindow,
     int RetryAfterSeconds,
-    string DecisionHeaderValue);
+    string DecisionHeaderValue,
+    int RetryAfterMs = 0);
