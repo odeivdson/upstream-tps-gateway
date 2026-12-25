@@ -17,6 +17,9 @@ public sealed class GatewaySnapshot
     public IReadOnlyDictionary<string, LaneConfig> LanesById { get; }
     public LaneConfig DefaultLane { get; }
     public RouteMatcher RouteMatcher { get; }
+    public long? PreviousConfigVersion { get; }
+    public string? UpdatedBy { get; }
+    public string? UpdatedAt { get; }
 
     public GatewaySnapshot(
         long configVersion,
@@ -25,7 +28,10 @@ public sealed class GatewaySnapshot
         int safetyMarginTps,
         DateTimeOffset loadedAtUtc,
         IReadOnlyList<LaneConfig> lanes,
-        RouteMatcher routeMatcher)
+        RouteMatcher routeMatcher,
+        long? previousConfigVersion = null,
+        string? updatedBy = null,
+        string? updatedAt = null)
     {
         ConfigVersion = configVersion;
         ConfigHash = configHash;
@@ -34,6 +40,9 @@ public sealed class GatewaySnapshot
         LoadedAtUtc = loadedAtUtc;
         Lanes = lanes;
         RouteMatcher = routeMatcher;
+        PreviousConfigVersion = previousConfigVersion;
+        UpdatedBy = updatedBy;
+        UpdatedAt = updatedAt;
 
         var dict = new Dictionary<string, LaneConfig>(lanes.Count, StringComparer.OrdinalIgnoreCase);
         LaneConfig? defaultLane = null;

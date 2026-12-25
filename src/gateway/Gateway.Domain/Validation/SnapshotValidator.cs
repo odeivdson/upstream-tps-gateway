@@ -12,7 +12,10 @@ public sealed record RawGatewayConfig(
     string ConfigHash,
     int GlobalMaxTps,
     int SafetyMarginTps,
-    IReadOnlyList<RawLaneConfig> Lanes);
+    IReadOnlyList<RawLaneConfig> Lanes,
+    long? PreviousConfigVersion = null,
+    string? UpdatedBy = null,
+    string? UpdatedAt = null);
 
 public sealed record RawLaneConfig(
     string Id,
@@ -160,9 +163,10 @@ public static class SnapshotValidator
             return SnapshotValidationResult.Failure(
                 $"The 'default' lane must have the lowest priority (highest numeric value). Current: {rawDefault.Priority}, max categorized: {maxOtherPriority}.");
 
-        if (sumBaseTps > raw.GlobalMaxTps)
+        var effectiveCeiling = raw.GlobalMaxTps - raw.SafetyMarginTps;
+        if (sumBaseTps > effectiveCeiling)
             return SnapshotValidationResult.Failure(
-                $"Sum of baseTps ({sumBaseTps}) exceeds globalMaxTps ({raw.GlobalMaxTps}).");
+                $"Sum of baseTps ({sumBaseTps}) exceeds effective ceiling ({effectiveCeiling} = globalMaxTps {raw.GlobalMaxTps} - safetyMarginTps {raw.SafetyMarginTps}).");
 
         var defaultLane = builtLanes.First(l =>
             string.Equals(l.Id, LaneConfig.DefaultLaneId, StringComparison.OrdinalIgnoreCase));
@@ -175,7 +179,10 @@ public static class SnapshotValidator
             raw.SafetyMarginTps,
             loadedAtUtc,
             builtLanes,
-            routeMatcher);
+            routeMatcher,
+            raw.PreviousConfigVersion,
+            raw.UpdatedBy,
+            raw.UpdatedAt);
 
         return SnapshotValidationResult.Success(snapshot);
     }
