@@ -69,4 +69,56 @@ public sealed class LockFreeCircuitBreakerTests
         Assert.Equal(CircuitState.Open, cb.CurrentState);
         Assert.False(cb.IsInCooldown);
     }
+
+    [Fact]
+    public void CircuitBreaker_ReleaseHalfOpenProbe_Should_Prevent_Permanent_Wedge()
+    {
+        long now = 1000;
+        var cb = new LockFreeCircuitBreaker(
+            failureThreshold: 1,
+            openDurationMs: 2000,
+            cooldownMs: 1000,
+            tickProvider: () => now);
+
+        Assert.True(cb.TryEnter(out var p0));
+        cb.RecordFailure(p0);
+        now += 2000;
+
+        Assert.True(cb.TryEnter(out var cancelledProbe));
+        Assert.True(cancelledProbe);
+        Assert.False(cb.TryEnter(out _));
+
+        cb.ReleaseHalfOpenProbe();
+
+        Assert.True(cb.TryEnter(out var retryProbe));
+        Assert.True(retryProbe);
+        cb.RecordSuccess(retryProbe);
+        Assert.Equal(CircuitState.Closed, cb.CurrentState);
+    }
+
+    [Fact]
+    public void CircuitBreaker_Should_Reclaim_Orphaned_HalfOpen_Probe_After_Lease()
+    {
+        long now = 1000;
+        var cb = new LockFreeCircuitBreaker(
+            failureThreshold: 1,
+            openDurationMs: 1000,
+            cooldownMs: 500,
+            tickProvider: () => now,
+            probeLeaseMs: 2000);
+
+        Assert.True(cb.TryEnter(out var p0));
+        cb.RecordFailure(p0);
+        now += 1000;
+
+        Assert.True(cb.TryEnter(out var stuckProbe));
+        Assert.True(stuckProbe);
+        Assert.False(cb.TryEnter(out _));
+
+        now += 2000;
+        Assert.True(cb.TryEnter(out var reclaimedProbe));
+        Assert.True(reclaimedProbe);
+        cb.RecordSuccess(reclaimedProbe);
+        Assert.Equal(CircuitState.Closed, cb.CurrentState);
+    }
 }
