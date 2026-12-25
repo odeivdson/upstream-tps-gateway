@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Gateway.Application.Ports;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -12,23 +15,29 @@ public sealed record KeycloakAuthOptions(
     string JwksUrl,
     int RefreshIntervalSeconds = 300,
     IReadOnlyList<string>? ValidIssuers = null,
-    long OnDemandRefreshCooldownMs = 15_000);
+    long OnDemandRefreshCooldownMs = 15_000,
+    int TokenCacheMaxEntries = 2048);
 
 /// <summary>
 /// Validador JWT local contra cache JWKS em memoria:
 /// - Publicacao atomica do conjunto de chaves e TokenValidationParameters via Volatile.Read / Interlocked.Exchange.
 /// - Parsing do header Bearer com ReadOnlySpan&lt;char&gt; e validacao unica via JsonWebTokenHandler.
-/// - Renovacao single-flight (Interlocked.CompareExchange) com cooldown anti-DoS em kid desconhecido.
+/// - Renovacao single-flight (Interlocked.CompareExchange) com cooldown anti-DoS apenas em kid desconhecido.
+/// - Cache limitado de tokens verificados (SHA-256) invalidado por expiracao ou rotacao de JWKS.
 /// - Preserva o JWKS anterior valido caso o Keycloak oscile durante renovacao.
 /// </summary>
 public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
 {
+    private const int MaxKidLength = 64;
+
     private readonly HttpClient _httpClient;
     private readonly KeycloakAuthOptions _options;
     private readonly ILogger<InboundJwtAuthValidator> _logger;
     private readonly JsonWebTokenHandler _tokenHandler = new() { MapInboundClaims = false };
+    private readonly ConcurrentDictionary<string, CachedTokenEntry> _tokenCache = new(StringComparer.Ordinal);
 
     private JwksSnapshot? _jwksSnapshot;
+    private int _jwksEpoch;
     private int _refreshInFlight;
     private long _lastOnDemandRefreshTick = long.MinValue;
 
@@ -54,7 +63,9 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
             keys.Where(k => !string.IsNullOrEmpty(k.KeyId)).Select(k => k.KeyId),
             StringComparer.Ordinal);
         var validationParams = BuildValidationParameters(keys);
-        Interlocked.Exchange(ref _jwksSnapshot, new JwksSnapshot(keys, kids, validationParams, DateTimeOffset.UtcNow));
+        var epoch = Interlocked.Increment(ref _jwksEpoch);
+        Interlocked.Exchange(ref _jwksSnapshot, new JwksSnapshot(keys, kids, validationParams, DateTimeOffset.UtcNow, epoch));
+        _tokenCache.Clear();
     }
 
     public TokenValidationOutcome ValidateBearerHeader(ReadOnlySpan<char> authorizationHeader)
@@ -76,15 +87,38 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
             return new TokenValidationOutcome(false, null, "jwks_not_loaded");
 
         var tokenString = tokenSpan.ToString();
+        var nowUtc = DateTimeOffset.UtcNow;
+        var cacheKey = ComputeTokenHash(tokenString);
+
+        if (_tokenCache.TryGetValue(cacheKey, out var cached) &&
+            cached.JwksEpoch == snapshot.Epoch &&
+            cached.ExpiresAtUtc > nowUtc)
+        {
+            return new TokenValidationOutcome(true, cached.ClientId, null);
+        }
 
         // Validacao unica sem duplo parsing e sem alocacao de TokenValidationParameters por request
         var result = _tokenHandler.ValidateTokenAsync(tokenString, snapshot.ValidationParameters).GetAwaiter().GetResult();
 
         if (!result.IsValid)
         {
-            if (result.Exception is SecurityTokenInvalidSignatureException or SecurityTokenSignatureKeyNotFoundException)
+            if (result.Exception is SecurityTokenSignatureKeyNotFoundException)
             {
-                TryTriggerOnDemandRefreshWithCooldown();
+                if (HasUnknownBoundedKid(tokenString, snapshot.KnownKids))
+                {
+                    TryTriggerOnDemandRefreshWithCooldown();
+                }
+                return new TokenValidationOutcome(false, null, "invalid_signature");
+            }
+
+            if (result.Exception is SecurityTokenInvalidSignatureException)
+            {
+                // So dispara refresh se o kid realmente nao estiver no JWKS atual;
+                // evita que assinaturas invalidas em kid conhecido envenenem o cooldown global.
+                if (HasUnknownBoundedKid(tokenString, snapshot.KnownKids))
+                {
+                    TryTriggerOnDemandRefreshWithCooldown();
+                }
                 return new TokenValidationOutcome(false, null, "invalid_signature");
             }
 
@@ -101,7 +135,58 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
             ?? claims.FindFirst("client_id")?.Value
             ?? claims.FindFirst("sub")?.Value;
 
+        if (result.SecurityToken is JsonWebToken jwt && jwt.ValidTo > nowUtc.UtcDateTime)
+        {
+            if (_tokenCache.Count >= _options.TokenCacheMaxEntries)
+            {
+                EvictExpiredOrTrim(nowUtc);
+            }
+            _tokenCache[cacheKey] = new CachedTokenEntry(clientId, new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero), snapshot.Epoch);
+        }
+
         return new TokenValidationOutcome(true, clientId, null);
+    }
+
+    private bool HasUnknownBoundedKid(string tokenString, HashSet<string> knownKids)
+    {
+        try
+        {
+            if (!_tokenHandler.CanReadToken(tokenString))
+                return false;
+
+            var jwt = _tokenHandler.ReadJsonWebToken(tokenString);
+            var kid = jwt.Kid;
+            if (string.IsNullOrEmpty(kid) || kid.Length > MaxKidLength)
+                return false;
+
+            return !knownKids.Contains(kid);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void EvictExpiredOrTrim(DateTimeOffset nowUtc)
+    {
+        foreach (var kv in _tokenCache)
+        {
+            if (kv.Value.ExpiresAtUtc <= nowUtc)
+            {
+                _tokenCache.TryRemove(kv.Key, out _);
+            }
+        }
+
+        if (_tokenCache.Count >= _options.TokenCacheMaxEntries)
+        {
+            _tokenCache.Clear();
+        }
+    }
+
+    private static string ComputeTokenHash(string token)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+        return Convert.ToHexString(hash);
     }
 
     private void TryTriggerOnDemandRefreshWithCooldown()
@@ -160,9 +245,11 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
                 keys.Where(k => !string.IsNullOrEmpty(k.KeyId)).Select(k => k.KeyId),
                 StringComparer.Ordinal);
             var validationParams = BuildValidationParameters(keys);
+            var epoch = Interlocked.Increment(ref _jwksEpoch);
 
-            Interlocked.Exchange(ref _jwksSnapshot, new JwksSnapshot(keys, kids, validationParams, DateTimeOffset.UtcNow));
-            _logger.LogInformation("Refreshed Keycloak JWKS cache ({KeyCount} keys).", keys.Length);
+            Interlocked.Exchange(ref _jwksSnapshot, new JwksSnapshot(keys, kids, validationParams, DateTimeOffset.UtcNow, epoch));
+            _tokenCache.Clear();
+            _logger.LogInformation("Refreshed Keycloak JWKS cache ({KeyCount} keys, epoch={Epoch}).", keys.Length, epoch);
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -185,12 +272,19 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
         ValidateLifetime = true,
         ClockSkew = TimeSpan.FromSeconds(15),
         ValidateIssuerSigningKey = true,
-        IssuerSigningKeys = signingKeys
+        IssuerSigningKeys = signingKeys,
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256]
     };
 
     private sealed record JwksSnapshot(
         SecurityKey[] SigningKeys,
         HashSet<string> KnownKids,
         TokenValidationParameters ValidationParameters,
-        DateTimeOffset LoadedAtUtc);
+        DateTimeOffset LoadedAtUtc,
+        int Epoch);
+
+    private readonly record struct CachedTokenEntry(
+        string? ClientId,
+        DateTimeOffset ExpiresAtUtc,
+        int JwksEpoch);
 }
