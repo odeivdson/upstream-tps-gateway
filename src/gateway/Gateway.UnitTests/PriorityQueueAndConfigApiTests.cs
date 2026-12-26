@@ -73,38 +73,57 @@ public sealed class PriorityQueueAndConfigApiTests
     }
 
     [Fact]
-    public void InternalConfigController_Validate_Should_Enforce_RBAC_And_Validate_Invariants()
+    public async Task InternalConfigController_Validate_Should_Enforce_RBAC_FailClosed_And_Validate_Invariants()
     {
-        var cfg = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        var emptyCfg = new ConfigurationBuilder().AddInMemoryCollection().Build();
         var store = new StubConfigMutationStore();
 
-        var forbiddenCtrl = new InternalConfigController(
-            new StubTokenValidator(new TokenValidationOutcome(true, "svc-customers-client", null)),
+        // Fail-closed: sem CONFIG_ADMIN_CLIENT_IDS, nem mesmo svc-readonly-ops pode mutar config
+        var failClosedCtrl = new InternalConfigController(
+            new StubTokenValidator(new TokenValidationOutcome(true, "svc-readonly-ops", null)),
             store,
             null,
-            cfg)
+            emptyCfg)
         { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
 
-        var forbidden = Assert.IsType<ObjectResult>(forbiddenCtrl.ValidateConfig(new ConfigValidateRequest(2, 25, 0, ValidLanes())));
-        Assert.Equal(StatusCodes.Status403Forbidden, forbidden.StatusCode);
+        var fcRes = Assert.IsType<ObjectResult>(await failClosedCtrl.ValidateConfigAsync(new ConfigValidateRequest(2, 25, 0, ValidLanes()), CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, fcRes.StatusCode);
 
-        var adminCtrl = new InternalConfigController(
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["CONFIG_ADMIN_CLIENT_IDS"] = "svc-config-admin"
+        }).Build();
+
+        var forbiddenCtrl = new InternalConfigController(
             new StubTokenValidator(new TokenValidationOutcome(true, "svc-readonly-ops", null)),
             store,
             null,
             cfg)
         { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
 
-        Assert.IsType<OkObjectResult>(adminCtrl.ValidateConfig(new ConfigValidateRequest(2, 25, 0, ValidLanes())));
-        Assert.IsType<BadRequestObjectResult>(adminCtrl.ValidateConfig(new ConfigValidateRequest(2, 10, 0, ValidLanes())));
+        var forbidden = Assert.IsType<ObjectResult>(await forbiddenCtrl.ValidateConfigAsync(new ConfigValidateRequest(2, 25, 0, ValidLanes()), CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, forbidden.StatusCode);
+
+        var adminCtrl = new InternalConfigController(
+            new StubTokenValidator(new TokenValidationOutcome(true, "svc-config-admin", null)),
+            store,
+            null,
+            cfg)
+        { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+
+        Assert.IsType<OkObjectResult>(await adminCtrl.ValidateConfigAsync(new ConfigValidateRequest(2, 25, 0, ValidLanes()), CancellationToken.None));
+        Assert.IsType<BadRequestObjectResult>(await adminCtrl.ValidateConfigAsync(new ConfigValidateRequest(2, 10, 0, ValidLanes()), CancellationToken.None));
     }
 
     [Fact]
     public async Task InternalConfigController_Update_History_And_Rollback_Should_Return_Expected_Codes()
     {
-        var cfg = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["CONFIG_ADMIN_CLIENT_IDS"] = "svc-config-admin"
+        }).Build();
         var snapshot = SnapshotValidator.ValidateAndBuild(
-            new RawGatewayConfig(2, "h2", 25, 0, ValidLanes(), 1, "svc-readonly-ops", "2026-12-26T10:00:00Z"),
+            new RawGatewayConfig(2, "h2", 25, 0, ValidLanes(), 1, "svc-config-admin", "2026-12-26T10:00:00Z"),
             DateTimeOffset.UtcNow).Snapshot!;
 
         var store = new StubConfigMutationStore
@@ -115,7 +134,7 @@ public sealed class PriorityQueueAndConfigApiTests
         };
 
         var ctrl = new InternalConfigController(
-            new StubTokenValidator(new TokenValidationOutcome(true, "svc-readonly-ops", null)),
+            new StubTokenValidator(new TokenValidationOutcome(true, "svc-config-admin", null)),
             store,
             null,
             cfg)

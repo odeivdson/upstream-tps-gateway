@@ -15,12 +15,10 @@ namespace Gateway.IntegrationTests;
 
 public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
 {
-    private readonly RedisContainer _redisContainer = new RedisBuilder()
-        .WithImage("redis:7-alpine")
+    private readonly RedisContainer _redisContainer = new RedisBuilder("redis:7-alpine")
         .Build();
 
-    private readonly MongoDbContainer _mongoContainer = new MongoDbBuilder()
-        .WithImage("mongo:7")
+    private readonly MongoDbContainer _mongoContainer = new MongoDbBuilder("mongo:7")
         .Build();
 
     private IConnectionMultiplexer _redis = null!;
@@ -207,5 +205,111 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
         Assert.False((await rdb.StringGetAsync("gw:status:instances:gw-test-1")).IsNullOrEmpty);
         Assert.False((await rdb.StringGetAsync("gw:status:lanes")).IsNullOrEmpty);
         Assert.NotNull(await rdb.KeyTimeToLiveAsync("gw:instances:index"));
+    }
+
+    [Fact]
+    public async Task RedisLua_Should_Enforce_FairShare_Per_Client_And_MultiUpstream_Isolation()
+    {
+        await FlushRedisAsync();
+        var db = _redis.GetDatabase();
+        await db.KeyDeleteAsync(["gw:win:upstream:partner-b:global", "gw:demand:upstream:partner-b:priorities",
+            "gw:win:lane:orders", "gw:win:lane:orders:client:svc-a", "gw:win:lane:orders:client:svc-b",
+            "gw:win:lane:partner-b-lane"]);
+
+        var limiter = new RedisLuaRateLimiter(_redis, headroomTps: 0);
+        var orders = new LaneConfig("orders", 6, 2, true, EnforcementMode.Enforce, new HashSet<string>(), [], "default", MaxTpsPerClient: 2);
+        var partnerB = new LaneConfig("partner-b-lane", 5, 1, true, EnforcementMode.Enforce, new HashSet<string>(), [], "partner-b");
+
+        Assert.True((await limiter.TryAcquireAsync(orders, 25, CancellationToken.None, "svc-a")).IsAllowed);
+        Assert.True((await limiter.TryAcquireAsync(orders, 25, CancellationToken.None, "svc-a")).IsAllowed);
+        var aDenied = await limiter.TryAcquireAsync(orders, 25, CancellationToken.None, "svc-a");
+        Assert.False(aDenied.IsAllowed);
+        Assert.Equal(QuotaDecisionKind.DeniedClientQuota, aDenied.Kind);
+        Assert.Equal("rate_limited_client_quota", aDenied.DecisionHeaderValue);
+
+        // Another client in the same lane still succeeds
+        Assert.True((await limiter.TryAcquireAsync(orders, 25, CancellationToken.None, "svc-b")).IsAllowed);
+
+        // Named upstream uses its own global sliding window key
+        Assert.True((await limiter.TryAcquireAsync(partnerB, 10, CancellationToken.None)).IsAllowed);
+        Assert.Equal(1, await db.SortedSetLengthAsync("gw:win:upstream:partner-b:global"));
+    }
+
+    [Fact]
+    public async Task RedisClusterAimd_Should_Coordinate_Reduction_RefreshTtl_And_Debounce_Recovery()
+    {
+        var db = _redis.GetDatabase();
+        await db.KeyDeleteAsync(["gw:aimd:reduction", "gw:aimd:cooldown", "gw:aimd:recovery_cooldown"]);
+
+        var localA = new AimdCeilingController(recoverySuccessThreshold: 2, maxReductionTps: 10, decreaseCooldownMs: 1000);
+        var localB = new AimdCeilingController(recoverySuccessThreshold: 2, maxReductionTps: 10, decreaseCooldownMs: 1000);
+        using var replicaA = new RedisClusterAimdController(_redis, localA, NullLogger<RedisClusterAimdController>.Instance, maxReductionTps: 10, decreaseCooldownMs: 1000, stateTtlSeconds: 30, recoveryCooldownMs: 1000);
+        using var replicaB = new RedisClusterAimdController(_redis, localB, NullLogger<RedisClusterAimdController>.Instance, maxReductionTps: 10, decreaseCooldownMs: 1000, stateTtlSeconds: 30, recoveryCooldownMs: 1000);
+
+        await replicaA.PropagateChangeAsync("default", decreased: true);
+        Assert.Equal(2, replicaA.CurrentReductionTps);
+
+        var synced = await replicaB.SyncFromRedisAsync("default");
+        Assert.Equal(2, synced);
+        Assert.Equal(2, replicaB.CurrentReductionTps);
+
+        // Concurrent/immediate recovery from sibling replica is debounced by distributed recovery_cooldown
+        await replicaA.PropagateChangeAsync("default", decreased: false);
+        Assert.Equal(1, replicaA.CurrentReductionTps);
+        await replicaB.PropagateChangeAsync("default", decreased: false);
+        Assert.Equal(1, replicaB.CurrentReductionTps); // debounced (still 1, not 0)
+
+        // TTL remains set on reduction key
+        var ttl = await db.KeyTimeToLiveAsync("gw:aimd:reduction");
+        Assert.NotNull(ttl);
+        Assert.True(ttl!.Value.TotalSeconds > 10);
+    }
+
+    [Fact]
+    public async Task MongoConfigSyncWorker_PubSub_Should_Reload_Immediately_On_Invalidation()
+    {
+        var opts = new MongoConfigOptions(_mongoContainer.GetConnectionString(), "gateway_pubsub_db", "gateway_configs", PollIntervalMs: 60_000);
+        var db = _mongo.GetDatabase(opts.DatabaseName);
+        var coll = db.GetCollection<BsonDocument>(opts.CollectionName);
+        await coll.DeleteManyAsync(FilterDefinition<BsonDocument>.Empty);
+
+        BsonDocument BuildDoc(long version, int payBase) => new()
+        {
+            { "_id", "active_config" },
+            { "configVersion", version },
+            { "globalMaxTps", 25 },
+            { "safetyMarginTps", 0 },
+            { "lanes", new BsonArray
+                {
+                    new BsonDocument { { "id", "payments" }, { "baseTps", payBase }, { "priority", 1 }, { "enabled", true }, { "enforcementMode", "enforce" } },
+                    new BsonDocument { { "id", "default" }, { "baseTps", 2 }, { "priority", 999 }, { "enabled", true }, { "enforcementMode", "enforce" } }
+                }
+            }
+        };
+
+        await coll.InsertOneAsync(BuildDoc(1, 8));
+        using var cts = new CancellationTokenSource();
+        var worker = new MongoConfigSyncWorker(_mongo, opts, new BasicGatewayTelemetry(), NullLogger<MongoConfigSyncWorker>.Instance, _redis);
+        await worker.PollOnceAsync(cts.Token);
+        await worker.TrySubscribeInvalidationChannelAsync();
+        Assert.Equal(1, worker.ActiveConfigVersion);
+
+        await coll.ReplaceOneAsync(Builders<BsonDocument>.Filter.Eq("_id", "active_config"), BuildDoc(2, 14));
+        await _redis.GetSubscriber().PublishAsync(RedisChannel.Literal(MongoConfigSyncWorker.ConfigInvalidateChannel), "2");
+
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (DateTime.UtcNow < deadline && worker.ActiveConfigVersion != 2)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(2, worker.ActiveConfigVersion);
+        Assert.Equal(14, worker.GetCurrentSnapshot()!.LanesById["payments"].BaseTps);
+
+        // Non-monotonic downgrade (v1 after v2) must be rejected keeping v2 active
+        await coll.ReplaceOneAsync(Builders<BsonDocument>.Filter.Eq("_id", "active_config"), BuildDoc(1, 5));
+        await worker.PollOnceAsync(cts.Token);
+        Assert.Equal(2, worker.ActiveConfigVersion);
+        Assert.Contains("Non-monotonic", worker.LastValidationError);
     }
 }

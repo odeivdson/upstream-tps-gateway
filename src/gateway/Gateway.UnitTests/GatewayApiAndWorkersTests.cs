@@ -36,7 +36,7 @@ public sealed class GatewayApiAndWorkersTests
 
     private sealed class StubRateLimiter(QuotaDecision decision) : IRateLimiter
     {
-        public ValueTask<QuotaDecision> TryAcquireAsync(GatewaySnapshot snapshot, LaneConfig lane, CancellationToken cancellationToken) =>
+        public ValueTask<QuotaDecision> TryAcquireAsync(GatewaySnapshot snapshot, LaneConfig lane, CancellationToken cancellationToken, string? clientId = null) =>
             ValueTask.FromResult(decision);
     }
 
@@ -252,6 +252,7 @@ public sealed class GatewayApiAndWorkersTests
         ctx.Request.Headers["X-Simulate-Status"] = "429";
         ctx.Items[GatewayHttpTransformer.CorrelationIdItemKey] = "corr-1";
         ctx.Items[GatewayHttpTransformer.LaneItemKey] = BuildSnapshot().LanesById["payments"];
+        ctx.Items[GatewayHttpTransformer.IsShadowLaneItemKey] = GatewayHttpTransformer.BoxedTrue;
         ctx.Items[GatewayHttpTransformer.IsShadowDecisionItemKey] = GatewayHttpTransformer.BoxedTrue;
 
         var proxyReq = new HttpRequestMessage(HttpMethod.Get, "http://upstream:3001/api/v1/payments");
@@ -275,7 +276,7 @@ public sealed class GatewayApiAndWorkersTests
     }
 
     [Fact]
-    public void InternalDiagnosticsController_Should_Enforce_Ops_ClientId_And_Hide_401_Reason()
+    public async Task InternalDiagnosticsController_Should_Enforce_Ops_ClientId_And_Hide_401_Reason()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
         var snap = BuildSnapshot();
@@ -290,7 +291,7 @@ public sealed class GatewayApiAndWorkersTests
             config)
         { ControllerContext = new ControllerContext { HttpContext = unauthCtx } };
 
-        var unauthResult = Assert.IsType<UnauthorizedObjectResult>(unauthCtrl.GetStatus());
+        var unauthResult = Assert.IsType<UnauthorizedObjectResult>(await unauthCtrl.GetStatusAsync(CancellationToken.None));
         Assert.DoesNotContain("SecurityTokenMalformedException", unauthResult.Value?.ToString() ?? string.Empty);
 
         var forbiddenCtrl = new InternalDiagnosticsController(
@@ -302,7 +303,7 @@ public sealed class GatewayApiAndWorkersTests
             config)
         { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
 
-        var forbiddenStatus = Assert.IsType<ObjectResult>(forbiddenCtrl.GetSnapshot());
+        var forbiddenStatus = Assert.IsType<ObjectResult>(await forbiddenCtrl.GetSnapshotAsync(CancellationToken.None));
         Assert.Equal(StatusCodes.Status403Forbidden, forbiddenStatus.StatusCode);
 
         var okCtrl = new InternalDiagnosticsController(
@@ -314,7 +315,7 @@ public sealed class GatewayApiAndWorkersTests
             config)
         { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
 
-        var okSnap = Assert.IsType<OkObjectResult>(okCtrl.GetSnapshot());
+        var okSnap = Assert.IsType<OkObjectResult>(await okCtrl.GetSnapshotAsync(CancellationToken.None));
         Assert.NotNull(okSnap.Value);
     }
 
