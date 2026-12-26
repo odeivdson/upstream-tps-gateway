@@ -4,11 +4,17 @@ services:
     container_name: gw-keycloak
     command: start-dev --import-realm --health-enabled=true
     environment:
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?Set KEYCLOAK_ADMIN in .env}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}
       KC_HTTP_PORT: 8080
+      JAVA_OPTS_APPEND: -Dkeycloak.migration.replace-placeholders=true
+      PAYMENTS_CLIENT_SECRET: ${PAYMENTS_CLIENT_SECRET:?Set PAYMENTS_CLIENT_SECRET in .env}
+      ORDERS_CLIENT_SECRET: ${ORDERS_CLIENT_SECRET:?Set ORDERS_CLIENT_SECRET in .env}
+      CUSTOMERS_CLIENT_SECRET: ${CUSTOMERS_CLIENT_SECRET:?Set CUSTOMERS_CLIENT_SECRET in .env}
+      OPS_CLIENT_SECRET: ${OPS_CLIENT_SECRET:?Set OPS_CLIENT_SECRET in .env}
+      CONFIG_ADMIN_CLIENT_SECRET: ${CONFIG_ADMIN_CLIENT_SECRET:?Set CONFIG_ADMIN_CLIENT_SECRET in .env}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./seed/keycloak-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
     healthcheck:
@@ -18,38 +24,46 @@ services:
       retries: 15
       start_period: 25s
     networks:
-      - gw-net
+      - gw-edge
+      - gw-internal
 
   redis:
     image: redis:7-alpine
     container_name: gw-redis
-    ports:
-      - "127.0.0.1:6379:6379"
-    command: redis-server --appendonly no --save ""
+    command: ["sh", "-c", "exec redis-server --appendonly no --save '' --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
     networks:
-      - gw-net
+      - gw-internal
 
   mongodb:
     image: mongo:7
     container_name: gw-mongodb
-    ports:
-      - "127.0.0.1:27017:27017"
+    command: ["mongod", "--auth", "--bind_ip_all"]
     environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?Set MONGO_ROOT_USER in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in .env}
       MONGO_INITDB_DATABASE: gateway_db
+      MONGO_APP_USER: ${MONGO_APP_USER:-gateway_app}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD in .env}
     volumes:
       - ./seed/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD-SHELL", "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
     networks:
-      - gw-net
+      - gw-internal
 
   fornecedor:
     build:
@@ -60,8 +74,6 @@ services:
       PORT: 3001
       UPSTREAM_MAX_TPS: 25
       WINDOW_MS: 1000
-    ports:
-      - "127.0.0.1:3001:3001"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -72,32 +84,43 @@ services:
       timeout: 3s
       retries: 10
     networks:
-      - gw-net
+      - gw-internal
 
   gateway:
     build:
       context: ./src/gateway
       dockerfile: Gateway.Api/Dockerfile
-    container_name: gw-gateway
     environment:
-      ASPNETCORE_URLS: http://+:8080
-      ASPNETCORE_ENVIRONMENT: Development
-      GATEWAY_INSTANCE_ID: gw-replica-1
-      GATEWAY_REPLICA_COUNT: 1
+      GATEWAY_PORT: 8080
+      MANAGEMENT_PORT: 9090
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      KEYCLOAK_REQUIRE_HTTPS: ${KEYCLOAK_REQUIRE_HTTPS:-false}
+      UPSTREAM_REQUIRE_HTTPS: ${UPSTREAM_REQUIRE_HTTPS:-false}
+      UPSTREAM_BLOCK_INTERNAL_IPS: ${UPSTREAM_BLOCK_INTERNAL_IPS:-false}
+      DIAGNOSTICS_ALLOWED_CLIENT_IDS: ${DIAGNOSTICS_ALLOWED_CLIENT_IDS:-svc-readonly-ops}
+      CONFIG_ADMIN_CLIENT_IDS: ${CONFIG_ADMIN_CLIENT_IDS:-svc-config-admin}
+      GATEWAY_REPLICA_COUNT: ${GATEWAY_REPLICA_COUNT:-1}
       UPSTREAM_BASE_URL: http://fornecedor:3001
-      REDIS_CONNECTION: redis:6379,abortConnect=false,connectTimeout=500,syncTimeout=25,asyncTimeout=25
-      MONGODB_CONNECTION: mongodb://mongodb:27017
+      UPSTREAM_AUTH_MODE: ${UPSTREAM_AUTH_MODE:-noop}
+      UPSTREAM_API_KEY_HEADER: ${UPSTREAM_API_KEY_HEADER:-X-Api-Key}
+      UPSTREAM_API_KEY: ${UPSTREAM_API_KEY:-}
+      REDIS_CONNECTION: redis:6379,password=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env},abortConnect=false,connectTimeout=500,syncTimeout=25,asyncTimeout=25
+      MONGODB_CONNECTION: mongodb://${MONGO_APP_USER:-gateway_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD in .env}@mongodb:27017/gateway_db?authSource=gateway_db
       MONGODB_DATABASE: gateway_db
       MONGODB_CONFIG_COLLECTION: gateway_configs
       KEYCLOAK_ISSUER: http://keycloak:8080/realms/gateway-realm
       KEYCLOAK_VALID_ISSUERS: http://keycloak:8080/realms/gateway-realm,http://localhost:8080/realms/gateway-realm
       KEYCLOAK_JWKS_URL: http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/certs
       KEYCLOAK_AUDIENCE: upstream-tps-gateway
-      SAFETY_MARGIN_TPS: 0
-      PRIORITY_HEADROOM_TPS: 2
-      ALLOW_SIMULATE_HEADERS: "true"
+      SAFETY_MARGIN_TPS: ${SAFETY_MARGIN_TPS:-0}
+      PRIORITY_HEADROOM_TPS: ${PRIORITY_HEADROOM_TPS:-2}
+      MAX_QUEUE_WAIT_MS: ${MAX_QUEUE_WAIT_MS:-0}
+      MAX_QUEUE_SIZE: ${MAX_QUEUE_SIZE:-64}
+      ALLOW_SIMULATE_HEADERS: ${ALLOW_SIMULATE_HEADERS:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
-      - "5000:8080"
+      - "127.0.0.1:5000:8080"
+      - "127.0.0.1:9090:9090"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -112,12 +135,14 @@ services:
       fornecedor:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/live || exit 1"]
+      test: ["CMD", "dotnet", "Gateway.Api.dll", "--healthcheck", "http://127.0.0.1:8080/health/ready"]
       interval: 5s
-      timeout: 3s
-      retries: 10
+      timeout: 4s
+      retries: 15
+      start_period: 15s
     networks:
-      - gw-net
+      - gw-edge
+      - gw-internal
 
   app-client:
     build:
@@ -129,6 +154,9 @@ services:
     environment:
       GATEWAY_BASE_URL: http://gateway:8080
       KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/token
+      PAYMENTS_CLIENT_SECRET: ${PAYMENTS_CLIENT_SECRET:?Set PAYMENTS_CLIENT_SECRET in .env}
+      ORDERS_CLIENT_SECRET: ${ORDERS_CLIENT_SECRET:?Set ORDERS_CLIENT_SECRET in .env}
+      CUSTOMERS_CLIENT_SECRET: ${CUSTOMERS_CLIENT_SECRET:?Set CUSTOMERS_CLIENT_SECRET in .env}
     depends_on:
       gateway:
         condition: service_healthy
@@ -139,8 +167,11 @@ services:
     cap_drop:
       - ALL
     networks:
-      - gw-net
+      - gw-edge
 
 networks:
-  gw-net:
+  gw-edge:
     driver: bridge
+  gw-internal:
+    driver: bridge
+    internal: true

@@ -1,0 +1,27 @@
+# Override for running Gateway.E2E.Tests against local Docker Compose stack:
+#   docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
+services:
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"
+    networks:
+      - gw-edge
+      - gw-internal
+
+  mongodb:
+    ports:
+      - "127.0.0.1:27017:27017"
+    networks:
+      - gw-edge
+      - gw-internal
+
+  fornecedor:
+    ports:
+      - "127.0.0.1:3001:3001"
+    networks:
+      - gw-edge
+      - gw-internal
+
+  gateway:
+    environment:
+      ALLOW_SIMULATE_HEADERS: "true"

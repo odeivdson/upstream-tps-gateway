@@ -6,48 +6,51 @@
 const dbName = "gateway_db";
 const gatewayDb = db.getSiblingDB(dbName);
 
-// Documento unico versionado: fonte de verdade lida em polling pelo Gateway.
-// Alteracoes feitas pelo PM aqui convergem em segundos via troca atomica de snapshot.
+// Cria role customizada: readWrite em gateway_configs, append-only (find + insert) em gateway_config_history
+const appUser = process.env.MONGO_APP_USER || "gateway_app";
+const appPassword = process.env.MONGO_APP_PASSWORD;
+if (appPassword) {
+  try {
+    gatewayDb.createRole({
+      role: "gatewayConfigWriter",
+      privileges: [
+        { resource: { db: dbName, collection: "gateway_configs" }, actions: ["find", "insert", "update"] },
+        { resource: { db: dbName, collection: "gateway_config_history" }, actions: ["find", "insert"] }
+      ],
+      roles: []
+    });
+  } catch (err) {
+    print(`[mongo-init] Role 'gatewayConfigWriter' ja existe: ${err.message}`);
+  }
+  try {
+    gatewayDb.createUser({
+      user: appUser,
+      pwd: appPassword,
+      roles: [{ role: "gatewayConfigWriter", db: dbName }]
+    });
+    print(`[mongo-init] Usuario de aplicacao '${appUser}' criado com menor privilegio em ${dbName}.`);
+  } catch (err) {
+    print(`[mongo-init] Usuario '${appUser}' ja existe ou nao pode ser criado: ${err.message}`);
+  }
+}
+
 const initialConfig = {
-  // Identificador fixo do documento ativo (leitura O(1) sem Replica Set)
   _id: "active_config",
-
-  // Versao monotona incrementada a cada alteracao do PM (usada para auditoria e rollback)
   configVersion: 1,
-
-  // Versao anterior para rastreabilidade de rollback
   previousConfigVersion: null,
-
-  // Usuario/sistema responsavel pela ultima alteracao
   updatedBy: "seed-init",
-
-  // Timestamp ISO UTC da ultima alteracao
   updatedAt: new Date().toISOString(),
-
-  // Teto global estrito compartilhado entre todas as lanes (padrao do fornecedor: 25 TPS)
   globalMaxTps: 25,
-
-  // Margem de seguranca opcional (padrao 0 = permite atingir 25 TPS exatos; >0 em prod para jitter)
   safetyMarginTps: 0,
-
-  // Lista de lanes (servicos) configuradas dinamicamente + lane "default" obrigatoria.
-  // Regra de ouro: sum(lanes[].baseTps) <= globalMaxTps
-  // Prioridade: menor valor numerico = maior prioridade (P1 > P2 > ... > default)
   lanes: [
     {
-      // Identificador unico da lane
       id: "payments",
-      // Cota garantida (base) em TPS quando houver demanda
       baseTps: 8,
-      // Prioridade mais alta (menor numero)
       priority: 1,
-      // Kill-switch operacional: false retorna 503 imediatamente sem encaminhar ao upstream
       enabled: true,
-      // "enforce" aplica bloqueio 429; "shadow" apenas calcula e marca X-Gateway-Decision: would_rate_limit
       enforcementMode: "enforce",
-      // Lista opcional de client_ids (azp) autorizados; vazio/nulo permite qualquer cliente autenticado
+      upstreamId: "default",
       allowedClientIds: ["svc-payments-client"],
-      // Regras de roteamento: metodo especifico ("POST", "GET") tem precedencia sobre "*"
       routes: [
         { method: "POST", pathPrefix: "/api/v1/payments" },
         { method: "GET", pathPrefix: "/api/v1/payments" }
@@ -59,6 +62,7 @@ const initialConfig = {
       priority: 2,
       enabled: true,
       enforcementMode: "enforce",
+      upstreamId: "default",
       allowedClientIds: ["svc-orders-client", "svc-payments-client"],
       routes: [
         { method: "*", pathPrefix: "/api/v1/orders" }
@@ -70,6 +74,7 @@ const initialConfig = {
       priority: 3,
       enabled: true,
       enforcementMode: "enforce",
+      upstreamId: "default",
       allowedClientIds: [],
       routes: [
         { method: "GET", pathPrefix: "/api/v1/customers" },
@@ -82,36 +87,35 @@ const initialConfig = {
       priority: 4,
       enabled: true,
       enforcementMode: "enforce",
+      upstreamId: "default",
       allowedClientIds: [],
       routes: [
         { method: "POST", pathPrefix: "/api/v1/notifications" }
       ]
     },
     {
-      // Lane obrigatoria para requisicoes que nao casarem com nenhuma rota parametrizada.
-      // Deve possuir sempre a menor prioridade (maior valor numerico) do sistema.
       id: "default",
       baseTps: 2,
       priority: 999,
       enabled: true,
       enforcementMode: "enforce",
+      upstreamId: "default",
       allowedClientIds: [],
       routes: []
     }
   ]
 };
 
-// Upsert idempotente da configuracao ativa
 gatewayDb.gateway_configs.replaceOne(
   { _id: "active_config" },
   initialConfig,
   { upsert: true }
 );
 
-// Registro inicial no historico de configuracoes para auditoria e rollback rapido
+const { _id, ...historySeed } = initialConfig;
 gatewayDb.gateway_config_history.updateOne(
   { configVersion: 1 },
-  { $setOnInsert: { ...initialConfig, archivedAt: new Date().toISOString() } },
+  { $setOnInsert: { ...historySeed, archivedAt: new Date().toISOString() } },
   { upsert: true }
 );
 
