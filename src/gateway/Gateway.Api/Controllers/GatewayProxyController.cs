@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Gateway.Application.Ports;
 using Gateway.Domain.Models;
+using Gateway.Infrastructure.Resilience;
 using Microsoft.AspNetCore.Mvc;
 using Yarp.ReverseProxy.Forwarder;
 
@@ -145,6 +146,7 @@ public sealed class GatewayProxyController : ControllerBase
     private readonly IHttpForwarder _forwarder;
     private readonly HttpMessageInvoker _upstreamInvoker;
     private readonly GatewayHttpTransformer _sharedTransformer;
+    private readonly PriorityWaitQueue? _priorityQueue;
     private readonly string _upstreamBaseUrl;
     private readonly TimeSpan _totalTimeout;
 
@@ -156,7 +158,8 @@ public sealed class GatewayProxyController : ControllerBase
         IHttpForwarder forwarder,
         HttpMessageInvoker upstreamInvoker,
         GatewayHttpTransformer sharedTransformer,
-        GatewayProxyOptions options)
+        GatewayProxyOptions options,
+        PriorityWaitQueue? priorityQueue = null)
     {
         _tokenValidator = tokenValidator;
         _snapshotProvider = snapshotProvider;
@@ -165,6 +168,7 @@ public sealed class GatewayProxyController : ControllerBase
         _forwarder = forwarder;
         _upstreamInvoker = upstreamInvoker;
         _sharedTransformer = sharedTransformer;
+        _priorityQueue = priorityQueue;
         _upstreamBaseUrl = options.UpstreamBaseUrl;
         _totalTimeout = TimeSpan.FromSeconds(Math.Clamp(options.TotalTimeoutSeconds, 1, 120));
     }
@@ -262,8 +266,38 @@ public sealed class GatewayProxyController : ControllerBase
             return;
         }
 
-        // 6. Admissao de TPS (Redis Lua ou fallback circular lock-free)
+        // 6. Admissao de TPS (Redis Lua ou fallback circular lock-free) com micro-fila por prioridade opcional
         var decision = await _rateLimiter.TryAcquireAsync(snapshot, lane, HttpContext.RequestAborted);
+        if (!decision.IsAllowed &&
+            decision.Kind != QuotaDecisionKind.DeniedLaneDisabled &&
+            _priorityQueue is { IsEnabled: true } &&
+            !HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            var waitResult = await _priorityQueue.WaitForTurnAsync(
+                lane.Priority,
+                decision.RetryAfterMs,
+                HttpContext.RequestAborted);
+
+            if (waitResult.QueueFull)
+            {
+                Response.Headers["Retry-After"] = decision.RetryAfterSeconds.ToString();
+                if (decision.RetryAfterMs > 0)
+                {
+                    Response.Headers["X-Retry-After-Ms"] = decision.RetryAfterMs.ToString();
+                }
+                Response.Headers["X-RateLimit-Remaining"] = "0";
+                Response.Headers["X-Gateway-Decision"] = "rate_limited_queue_full";
+                Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                _telemetry.RecordRequest(lane.Id, 429, "rate_limited_queue_full", GetElapsedMs(reqStart));
+                return;
+            }
+
+            if (waitResult.AcquiredSlot)
+            {
+                decision = await _rateLimiter.TryAcquireAsync(snapshot, lane, HttpContext.RequestAborted);
+            }
+        }
+
         if (!decision.IsAllowed)
         {
             if (decision.Kind == QuotaDecisionKind.DeniedLaneDisabled)

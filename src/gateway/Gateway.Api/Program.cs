@@ -55,6 +55,7 @@ builder.Services.AddSingleton<IMongoClient>(_ => new MongoClient(mongoConn));
 builder.Services.AddSingleton(new MongoConfigOptions(mongoConn, mongoDb, mongoColl, PollIntervalMs: 1500, DefaultSafetyMarginTps: safetyMargin));
 builder.Services.AddSingleton<MongoConfigSyncWorker>();
 builder.Services.AddSingleton<ISnapshotProvider>(sp => sp.GetRequiredService<MongoConfigSyncWorker>());
+builder.Services.AddSingleton<IConfigMutationStore, MongoConfigMutationStore>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MongoConfigSyncWorker>());
 
 // Keycloak JWKS Auth Validator (ITokenValidator)
@@ -91,6 +92,10 @@ var redisConn = builder.Configuration["REDIS_CONNECTION"] ?? "localhost:6379,abo
 var instanceId = builder.Configuration["GATEWAY_INSTANCE_ID"] ?? $"gw-{Environment.MachineName}-{Environment.ProcessId}";
 var fallbackReplicas = int.TryParse(builder.Configuration["GATEWAY_REPLICA_COUNT"], out var rc) ? Math.Max(1, rc) : 1;
 var headroomTps = int.TryParse(builder.Configuration["PRIORITY_HEADROOM_TPS"], out var ht) ? Math.Max(0, ht) : 0;
+var maxQueueWaitMs = int.TryParse(builder.Configuration["MAX_QUEUE_WAIT_MS"], out var mqw) ? Math.Clamp(mqw, 0, 2000) : 0;
+var maxQueueSize = int.TryParse(builder.Configuration["MAX_QUEUE_SIZE"], out var mqs) ? Math.Clamp(mqs, 1, 1024) : 64;
+
+builder.Services.AddSingleton(_ => new PriorityWaitQueue(maxQueueWaitMs, maxQueueSize));
 
 builder.Services.AddSingleton<IConnectionMultiplexer>(_ =>
 {
