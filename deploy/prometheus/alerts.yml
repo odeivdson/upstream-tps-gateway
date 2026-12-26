@@ -1,0 +1,68 @@
+groups:
+  - name: upstream-tps-gateway.alerts
+    rules:
+      - alert: GatewayRedisCircuitBreakerOpen
+        expr: gw_redis_cb_state == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway Redis circuit breaker is OPEN"
+          description: "Redis limiter circuit breaker stayed OPEN for >30s; traffic is running on local circular fallback."
+
+      - alert: GatewayUpstreamCircuitBreakerOpen
+        expr: gw_upstream_cb_state == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway upstream circuit breaker is OPEN ({{ $labels.upstream }})"
+          description: "Upstream '{{ $labels.upstream }}' exceeded 5xx failure threshold and is failing fast with 503."
+
+      - alert: GatewayAimdCeilingDegraded
+        expr: gw_aimd_effective_max_tps < 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway AIMD reduced effective ceiling ({{ $labels.upstream }})"
+          description: "Effective max TPS for upstream '{{ $labels.upstream }}' stayed at {{ $value }} for >1m due to upstream HTTP 429 responses."
+
+      - alert: GatewayHighRateLimitRatio
+        expr: |
+          sum(rate(gw_requests_total{status="429"}[2m]))
+          /
+          clamp_min(sum(rate(gw_requests_total[2m])), 0.001) > 0.25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway 429 rejection ratio above 25%"
+          description: "More than 25% of gateway requests are being rate-limited over the last 2 minutes."
+
+      - alert: GatewayConfigReloadFailures
+        expr: increase(gw_snapshot_reload_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway rejected invalid MongoDB config update"
+          description: "At least one snapshot reload failure occurred in the last 5 minutes; previous valid snapshot remains active."
+
+      - alert: GatewayHighP99Latency
+        expr: histogram_quantile(0.99, sum(rate(gw_request_duration_ms_bucket[5m])) by (le)) > 500
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway p99 request latency > 500 ms"
+          description: "End-to-end gateway p99 latency exceeded 500 ms for 3 minutes."
+
+      - alert: GatewayQueueRejections
+        expr: increase(gw_queue_rejected_total[2m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PriorityWaitQueue reached capacity"
+          description: "Bounded priority micro-queue rejected requests with rate_limited_queue_full."
