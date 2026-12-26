@@ -18,7 +18,9 @@ public sealed record LaneConfig(
     bool Enabled,
     EnforcementMode EnforcementMode,
     IReadOnlySet<string> AllowedClientIds,
-    IReadOnlyList<RouteRule> Routes)
+    IReadOnlyList<RouteRule> Routes,
+    string UpstreamId = UpstreamConfig.DefaultUpstreamId,
+    int? MaxTpsPerClient = null)
 {
     public const string DefaultLaneId = "default";
 

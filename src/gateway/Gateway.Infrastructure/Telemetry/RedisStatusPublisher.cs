@@ -22,6 +22,7 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
     private readonly string _instanceId;
     private readonly int _fallbackReplicaCount;
     private readonly int _publishIntervalMs;
+    private readonly RedisClusterAimdController? _clusterAimd;
 
     private int _lastValidReplicaCount;
 
@@ -39,6 +40,7 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
         _snapshotProvider = snapshotProvider;
         _circuitBreaker = circuitBreaker;
         _aimd = aimd;
+        _clusterAimd = aimd as RedisClusterAimdController;
         _logger = logger;
         _instanceId = instanceId;
         _fallbackReplicaCount = Math.Max(1, fallbackReplicaCount);
@@ -107,6 +109,11 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
             if (activeReplicas > 0)
             {
                 Volatile.Write(ref _lastValidReplicaCount, activeReplicas);
+            }
+
+            if (_clusterAimd is not null)
+            {
+                await _clusterAimd.SyncAllFromRedisAsync(cancellationToken);
             }
 
             var snapshot = _snapshotProvider.GetCurrentSnapshot();

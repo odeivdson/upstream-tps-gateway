@@ -1,5 +1,6 @@
 using Gateway.Application.Ports;
 using Gateway.Domain.Validation;
+using Gateway.Infrastructure.Config;
 using Microsoft.AspNetCore.Mvc;
 using StackExchange.Redis;
 
@@ -10,17 +11,19 @@ public sealed record ConfigUpdateRequest(
     long ConfigVersion,
     int GlobalMaxTps,
     int SafetyMarginTps,
-    IReadOnlyList<RawLaneConfig> Lanes);
+    IReadOnlyList<RawLaneConfig> Lanes,
+    IReadOnlyList<RawUpstreamConfig>? Upstreams = null);
 
 public sealed record ConfigValidateRequest(
     long ConfigVersion,
     int GlobalMaxTps,
     int SafetyMarginTps,
-    IReadOnlyList<RawLaneConfig> Lanes);
+    IReadOnlyList<RawLaneConfig> Lanes,
+    IReadOnlyList<RawUpstreamConfig>? Upstreams = null);
 
 /// <summary>
-/// Control-Plane API protegida por RBAC para validacao dry-run, atualizacao com CAS,
-/// historico de auditoria e rollback em 1 clique da configuracao dinamica do gateway.
+/// Control-Plane API protegida por RBAC (fail-closed sem CONFIG_ADMIN_CLIENT_IDS)
+/// com validacao JWT assincrona, dry-run, CAS, historico e rollback em 1 clique.
 /// </summary>
 [ApiController]
 [Route("_internal/config")]
@@ -32,22 +35,29 @@ public sealed class InternalConfigController : ControllerBase
     private readonly IConfigMutationStore _mutationStore;
     private readonly IConnectionMultiplexer? _redis;
     private readonly HashSet<string> _allowedAdminClients;
+    private readonly bool _requireHttpsUpstreams;
+    private readonly IReadOnlySet<string>? _allowedUpstreamHosts;
 
     public InternalConfigController(
         ITokenValidator tokenValidator,
         IConfigMutationStore mutationStore,
         IConnectionMultiplexer? redis,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        MongoConfigOptions? configOptions = null)
     {
         _tokenValidator = tokenValidator;
         _mutationStore = mutationStore;
         _redis = redis;
+        _requireHttpsUpstreams = configOptions?.RequireHttpsUpstreams ?? false;
+        _allowedUpstreamHosts = configOptions?.AllowedUpstreamHosts;
 
+        // Fail-closed: nunca faz fallback para svc-readonly-ops (cliente somente-leitura)
         var rawAdmins = configuration["CONFIG_ADMIN_CLIENT_IDS"];
-        var clients = string.IsNullOrWhiteSpace(rawAdmins)
-            ? new[] { "svc-readonly-ops" }
-            : rawAdmins.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        _allowedAdminClients = new HashSet<string>(clients, StringComparer.Ordinal);
+        _allowedAdminClients = string.IsNullOrWhiteSpace(rawAdmins)
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(
+                rawAdmins.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                StringComparer.Ordinal);
     }
 
     [HttpPost("validate")]
@@ -55,9 +65,9 @@ public sealed class InternalConfigController : ControllerBase
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public IActionResult ValidateConfig([FromBody] ConfigValidateRequest request)
+    public async Task<IActionResult> ValidateConfigAsync([FromBody] ConfigValidateRequest request, CancellationToken cancellationToken)
     {
-        var authError = AuthorizeAdmin(out _);
+        var (authError, _) = await AuthorizeAdminAsync(cancellationToken);
         if (authError is not null)
             return authError;
 
@@ -66,9 +76,10 @@ public sealed class InternalConfigController : ControllerBase
             string.Empty,
             request.GlobalMaxTps,
             request.SafetyMarginTps,
-            request.Lanes);
+            request.Lanes,
+            Upstreams: request.Upstreams);
 
-        var result = SnapshotValidator.ValidateAndBuild(raw, DateTimeOffset.UtcNow);
+        var result = SnapshotValidator.ValidateAndBuild(raw, DateTimeOffset.UtcNow, _requireHttpsUpstreams, _allowedUpstreamHosts);
         if (!result.IsValid || result.Snapshot is null)
         {
             return BadRequest(new { valid = false, error = result.ErrorMessage });
@@ -93,7 +104,7 @@ public sealed class InternalConfigController : ControllerBase
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> UpdateConfigAsync([FromBody] ConfigUpdateRequest request, CancellationToken cancellationToken)
     {
-        var authError = AuthorizeAdmin(out var clientId);
+        var (authError, clientId) = await AuthorizeAdminAsync(cancellationToken);
         if (authError is not null)
             return authError;
 
@@ -102,7 +113,8 @@ public sealed class InternalConfigController : ControllerBase
             string.Empty,
             request.GlobalMaxTps,
             request.SafetyMarginTps,
-            request.Lanes);
+            request.Lanes,
+            Upstreams: request.Upstreams);
 
         var outcome = await _mutationStore.UpdateConfigAsync(
             raw,
@@ -139,7 +151,7 @@ public sealed class InternalConfigController : ControllerBase
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> GetHistoryAsync([FromQuery] int limit = 20, CancellationToken cancellationToken = default)
     {
-        var authError = AuthorizeAdmin(out _);
+        var (authError, _) = await AuthorizeAdminAsync(cancellationToken);
         if (authError is not null)
             return authError;
 
@@ -155,7 +167,7 @@ public sealed class InternalConfigController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> RollbackAsync(long version, CancellationToken cancellationToken)
     {
-        var authError = AuthorizeAdmin(out var clientId);
+        var (authError, clientId) = await AuthorizeAdminAsync(cancellationToken);
         if (authError is not null)
             return authError;
 
@@ -185,22 +197,22 @@ public sealed class InternalConfigController : ControllerBase
         });
     }
 
-    private IActionResult? AuthorizeAdmin(out string? clientId)
+    private async Task<(IActionResult? Error, string? ClientId)> AuthorizeAdminAsync(CancellationToken cancellationToken)
     {
-        var auth = _tokenValidator.ValidateBearerHeader(Request.Headers.Authorization.ToString().AsSpan());
+        var auth = await _tokenValidator.ValidateBearerHeaderAsync(Request.Headers.Authorization.ToString(), cancellationToken);
         if (!auth.IsValid)
         {
-            clientId = null;
-            return Unauthorized(new { error = "unauthorized" });
+            return (Unauthorized(new { error = "unauthorized" }), null);
         }
 
-        clientId = auth.ClientId;
-        if (string.IsNullOrEmpty(clientId) || !_allowedAdminClients.Contains(clientId))
+        if (_allowedAdminClients.Count == 0 ||
+            string.IsNullOrEmpty(auth.ClientId) ||
+            !_allowedAdminClients.Contains(auth.ClientId))
         {
-            return StatusCode(StatusCodes.Status403Forbidden, new { error = "forbidden" });
+            return (StatusCode(StatusCodes.Status403Forbidden, new { error = "forbidden" }), auth.ClientId);
         }
 
-        return null;
+        return (null, auth.ClientId);
     }
 
     private async Task TryPublishInvalidationHintAsync(long version)

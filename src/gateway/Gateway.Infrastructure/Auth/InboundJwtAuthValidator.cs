@@ -70,51 +70,116 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
 
     public TokenValidationOutcome ValidateBearerHeader(ReadOnlySpan<char> authorizationHeader)
     {
-        if (authorizationHeader.IsEmpty)
-            return new TokenValidationOutcome(false, null, "missing_authorization_header");
+        if (!TryExtractToken(authorizationHeader, out var tokenString, out var snapshot, out var earlyFailure))
+        {
+            return earlyFailure;
+        }
 
-        const string prefix = "Bearer ";
-        var trimmed = authorizationHeader.Trim();
-        if (!trimmed.StartsWith(prefix.AsSpan(), StringComparison.OrdinalIgnoreCase))
-            return new TokenValidationOutcome(false, null, "invalid_authorization_scheme");
-
-        var tokenSpan = trimmed[prefix.Length..].Trim();
-        if (tokenSpan.IsEmpty)
-            return new TokenValidationOutcome(false, null, "empty_bearer_token");
-
-        var snapshot = Volatile.Read(ref _jwksSnapshot);
-        if (snapshot is null)
-            return new TokenValidationOutcome(false, null, "jwks_not_loaded");
-
-        var tokenString = tokenSpan.ToString();
         var nowUtc = DateTimeOffset.UtcNow;
         var cacheKey = ComputeTokenHash(tokenString);
 
         if (_tokenCache.TryGetValue(cacheKey, out var cached) &&
-            cached.JwksEpoch == snapshot.Epoch &&
+            cached.JwksEpoch == snapshot!.Epoch &&
             cached.ExpiresAtUtc > nowUtc)
         {
             return new TokenValidationOutcome(true, cached.ClientId, null);
         }
 
-        // Validacao unica sem duplo parsing e sem alocacao de TokenValidationParameters por request
-        var result = _tokenHandler.ValidateTokenAsync(tokenString, snapshot.ValidationParameters).GetAwaiter().GetResult();
+        var result = _tokenHandler.ValidateTokenAsync(tokenString, snapshot!.ValidationParameters).GetAwaiter().GetResult();
+        return FinalizeValidation(result, tokenString, cacheKey, snapshot, nowUtc);
+    }
 
+    public async ValueTask<TokenValidationOutcome> ValidateBearerHeaderAsync(
+        string? authorizationHeader,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var span = authorizationHeader is null ? ReadOnlySpan<char>.Empty : authorizationHeader.AsSpan();
+        if (!TryExtractToken(span, out var tokenString, out var snapshot, out var earlyFailure))
+        {
+            return earlyFailure;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var cacheKey = ComputeTokenHash(tokenString);
+
+        if (_tokenCache.TryGetValue(cacheKey, out var cached) &&
+            cached.JwksEpoch == snapshot!.Epoch &&
+            cached.ExpiresAtUtc > nowUtc)
+        {
+            return new TokenValidationOutcome(true, cached.ClientId, null);
+        }
+
+        // Validacao totalmente assincrona no cache miss (sem sync-over-async)
+        var result = await _tokenHandler.ValidateTokenAsync(tokenString, snapshot!.ValidationParameters).ConfigureAwait(false);
+        return FinalizeValidation(result, tokenString, cacheKey, snapshot, nowUtc);
+    }
+
+    private bool TryExtractToken(
+        ReadOnlySpan<char> authorizationHeader,
+        out string tokenString,
+        out JwksSnapshot? snapshot,
+        out TokenValidationOutcome failure)
+    {
+        tokenString = string.Empty;
+        snapshot = null;
+
+        if (authorizationHeader.IsEmpty)
+        {
+            failure = new TokenValidationOutcome(false, null, "missing_authorization_header");
+            return false;
+        }
+
+        const string scheme = "Bearer";
+        var trimmed = authorizationHeader.Trim();
+        if (!trimmed.StartsWith(scheme.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            failure = new TokenValidationOutcome(false, null, "invalid_authorization_scheme");
+            return false;
+        }
+
+        if (trimmed.Length == scheme.Length)
+        {
+            failure = new TokenValidationOutcome(false, null, "empty_bearer_token");
+            return false;
+        }
+
+        if (!char.IsWhiteSpace(trimmed[scheme.Length]))
+        {
+            failure = new TokenValidationOutcome(false, null, "invalid_authorization_scheme");
+            return false;
+        }
+
+        var tokenSpan = trimmed[scheme.Length..].Trim();
+        if (tokenSpan.IsEmpty)
+        {
+            failure = new TokenValidationOutcome(false, null, "empty_bearer_token");
+            return false;
+        }
+
+        snapshot = Volatile.Read(ref _jwksSnapshot);
+        if (snapshot is null)
+        {
+            failure = new TokenValidationOutcome(false, null, "jwks_not_loaded");
+            return false;
+        }
+
+        tokenString = tokenSpan.ToString();
+        failure = default;
+        return true;
+    }
+
+    private TokenValidationOutcome FinalizeValidation(
+        TokenValidationResult result,
+        string tokenString,
+        string cacheKey,
+        JwksSnapshot snapshot,
+        DateTimeOffset nowUtc)
+    {
         if (!result.IsValid)
         {
-            if (result.Exception is SecurityTokenSignatureKeyNotFoundException)
+            if (result.Exception is SecurityTokenSignatureKeyNotFoundException or SecurityTokenInvalidSignatureException)
             {
-                if (HasUnknownBoundedKid(tokenString, snapshot.KnownKids))
-                {
-                    TryTriggerOnDemandRefreshWithCooldown();
-                }
-                return new TokenValidationOutcome(false, null, "invalid_signature");
-            }
-
-            if (result.Exception is SecurityTokenInvalidSignatureException)
-            {
-                // So dispara refresh se o kid realmente nao estiver no JWKS atual;
-                // evita que assinaturas invalidas em kid conhecido envenenem o cooldown global.
                 if (HasUnknownBoundedKid(tokenString, snapshot.KnownKids))
                 {
                     TryTriggerOnDemandRefreshWithCooldown();
@@ -130,10 +195,10 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
             return new TokenValidationOutcome(false, null, $"invalid_token:{result.Exception?.GetType().Name ?? "unknown"}");
         }
 
+        // Nao faz fallback para 'sub' em autorizacao service-to-service
         var claims = result.ClaimsIdentity;
         var clientId = claims.FindFirst("azp")?.Value
-            ?? claims.FindFirst("client_id")?.Value
-            ?? claims.FindFirst("sub")?.Value;
+            ?? claims.FindFirst("client_id")?.Value;
 
         if (result.SecurityToken is JsonWebToken jwt && jwt.ValidTo > nowUtc.UtcDateTime)
         {
@@ -179,7 +244,17 @@ public sealed class InboundJwtAuthValidator : BackgroundService, ITokenValidator
 
         if (_tokenCache.Count >= _options.TokenCacheMaxEntries)
         {
-            _tokenCache.Clear();
+            // Eviccao parcial ordenada por expiracao (evita Clear() total e thrashing RSA)
+            var toRemoveCount = Math.Max(1, _options.TokenCacheMaxEntries / 8);
+            var oldest = _tokenCache
+                .OrderBy(kv => kv.Value.ExpiresAtUtc)
+                .Take(toRemoveCount)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var key in oldest)
+            {
+                _tokenCache.TryRemove(key, out _);
+            }
         }
     }
 

@@ -22,6 +22,7 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
 
     private readonly IMongoCollection<BsonDocument> _activeCollection;
     private readonly IMongoCollection<BsonDocument> _historyCollection;
+    private readonly MongoConfigOptions _options;
     private readonly MongoConfigSyncWorker _syncWorker;
     private readonly ILogger<MongoConfigMutationStore> _logger;
 
@@ -34,6 +35,7 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
         var db = mongoClient.GetDatabase(options.DatabaseName);
         _activeCollection = db.GetCollection<BsonDocument>(options.CollectionName);
         _historyCollection = db.GetCollection<BsonDocument>(HistoryCollectionName);
+        _options = options;
         _syncWorker = syncWorker;
         _logger = logger;
     }
@@ -61,7 +63,11 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
             UpdatedAt = nowIso
         };
 
-        var validation = SnapshotValidator.ValidateAndBuild(normalizedRaw, DateTimeOffset.UtcNow);
+        var validation = SnapshotValidator.ValidateAndBuild(
+            normalizedRaw,
+            DateTimeOffset.UtcNow,
+            _options.RequireHttpsUpstreams,
+            _options.AllowedUpstreamHosts);
         if (!validation.IsValid || validation.Snapshot is null)
         {
             return new ConfigMutationResult(false, 400, "validation_failed", validation.ErrorMessage);
@@ -209,7 +215,7 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
                 }
             }
 
-            lanesArray.Add(new BsonDocument
+            var laneDoc = new BsonDocument
             {
                 { "id", lane.Id },
                 { "baseTps", lane.BaseTps },
@@ -218,10 +224,19 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
                 { "enforcementMode", lane.EnforcementMode },
                 { "allowedClientIds", clientsArray },
                 { "routes", routesArray }
-            });
+            };
+            if (!string.IsNullOrWhiteSpace(lane.UpstreamId))
+            {
+                laneDoc["upstreamId"] = lane.UpstreamId;
+            }
+            if (lane.MaxTpsPerClient.HasValue)
+            {
+                laneDoc["maxTpsPerClient"] = lane.MaxTpsPerClient.Value;
+            }
+            lanesArray.Add(laneDoc);
         }
 
-        return new BsonDocument
+        var doc = new BsonDocument
         {
             { "_id", ActiveConfigId },
             { "configVersion", raw.ConfigVersion },
@@ -232,6 +247,27 @@ public sealed class MongoConfigMutationStore : IConfigMutationStore
             { "safetyMarginTps", raw.SafetyMarginTps },
             { "lanes", lanesArray }
         };
+
+        if (raw.Upstreams is { Count: > 0 })
+        {
+            var upsArray = new BsonArray();
+            foreach (var up in raw.Upstreams)
+            {
+                upsArray.Add(new BsonDocument
+                {
+                    { "id", up.Id },
+                    { "baseUrl", up.BaseUrl },
+                    { "globalMaxTps", up.GlobalMaxTps },
+                    { "safetyMarginTps", up.SafetyMarginTps },
+                    { "authProfile", up.AuthProfile ?? "default" },
+                    { "maxConnectionsHighPriority", up.MaxConnectionsHighPriority },
+                    { "maxConnectionsNormalPriority", up.MaxConnectionsNormalPriority }
+                });
+            }
+            doc["upstreams"] = upsArray;
+        }
+
+        return doc;
     }
 
     private static string ComputeSha256(string input)

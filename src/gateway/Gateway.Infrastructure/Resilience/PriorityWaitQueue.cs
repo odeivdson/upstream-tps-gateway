@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Gateway.Application.Ports;
 
 namespace Gateway.Infrastructure.Resilience;
 
@@ -19,12 +20,18 @@ public sealed class PriorityWaitQueue
     private int _currentDepth;
     private int _activeDispatches;
     private readonly int _maxConcurrentWakeups;
+    private readonly IGatewayTelemetry? _telemetry;
 
-    public PriorityWaitQueue(int maxWaitMs = 0, int maxQueueSize = 64, int maxConcurrentWakeups = 4)
+    public PriorityWaitQueue(
+        int maxWaitMs = 0,
+        int maxQueueSize = 64,
+        int maxConcurrentWakeups = 4,
+        IGatewayTelemetry? telemetry = null)
     {
         _maxWaitMs = Math.Clamp(maxWaitMs, 0, 2000);
         _maxQueueSize = Math.Max(1, maxQueueSize);
         _maxConcurrentWakeups = Math.Max(1, maxConcurrentWakeups);
+        _telemetry = telemetry;
     }
 
     public bool IsEnabled => _maxWaitMs > 0;
@@ -38,7 +45,8 @@ public sealed class PriorityWaitQueue
     public async Task<QueueWaitResult> WaitForTurnAsync(
         int priority,
         int suggestedWaitMs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? laneId = null)
     {
         if (!IsEnabled || cancellationToken.IsCancellationRequested)
         {
@@ -53,6 +61,7 @@ public sealed class PriorityWaitQueue
         {
             if (_currentDepth >= _maxQueueSize)
             {
+                _telemetry?.RecordQueueWait(laneId ?? "unknown", 0, queueFull: true);
                 return new QueueWaitResult(false, true, 0);
             }
 
@@ -92,11 +101,15 @@ public sealed class PriorityWaitQueue
                 await Task.Delay(pacingDelay, cancellationToken).ConfigureAwait(false);
             }
 
-            return new QueueWaitResult(true, false, GetElapsedMs(startTs));
+            var finalWaitMs = GetElapsedMs(startTs);
+            _telemetry?.RecordQueueWait(laneId ?? "unknown", finalWaitMs, queueFull: false);
+            return new QueueWaitResult(true, false, finalWaitMs);
         }
         catch (OperationCanceledException)
         {
-            return new QueueWaitResult(false, false, GetElapsedMs(startTs));
+            var cancelWaitMs = GetElapsedMs(startTs);
+            _telemetry?.RecordQueueWait(laneId ?? "unknown", cancelWaitMs, queueFull: false);
+            return new QueueWaitResult(false, false, cancelWaitMs);
         }
         finally
         {

@@ -5,8 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace Gateway.Api.Controllers;
 
 /// <summary>
-/// Endpoints diagnosticos somente-leitura protegidos por JWT (fora do limitador de 25 TPS).
-/// Permitem inspecao operacional pelo PM/SRE sem necessidade de UI.
+/// Endpoints diagnosticos somente-leitura protegidos por JWT assincrono (fora do limitador de TPS).
 /// </summary>
 [ApiController]
 [Route("_internal")]
@@ -17,6 +16,7 @@ public sealed class InternalDiagnosticsController : ControllerBase
     private readonly LockFreeCircuitBreaker _circuitBreaker;
     private readonly IAimdController _aimd;
     private readonly IReplicaDiscovery _replicaDiscovery;
+    private readonly UpstreamCircuitBreakerRegistry? _upstreamCircuitBreakers;
     private readonly HashSet<string> _allowedDiagnosticsClients;
 
     public InternalDiagnosticsController(
@@ -25,13 +25,15 @@ public sealed class InternalDiagnosticsController : ControllerBase
         LockFreeCircuitBreaker circuitBreaker,
         IAimdController aimd,
         IReplicaDiscovery replicaDiscovery,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        UpstreamCircuitBreakerRegistry? upstreamCircuitBreakers = null)
     {
         _tokenValidator = tokenValidator;
         _snapshotProvider = snapshotProvider;
         _circuitBreaker = circuitBreaker;
         _aimd = aimd;
         _replicaDiscovery = replicaDiscovery;
+        _upstreamCircuitBreakers = upstreamCircuitBreakers;
 
         var allowedRaw = configuration["DIAGNOSTICS_ALLOWED_CLIENT_IDS"];
         var clients = string.IsNullOrWhiteSpace(allowedRaw)
@@ -44,9 +46,9 @@ public sealed class InternalDiagnosticsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public IActionResult GetStatus()
+    public async Task<IActionResult> GetStatusAsync(CancellationToken cancellationToken)
     {
-        var auth = _tokenValidator.ValidateBearerHeader(Request.Headers.Authorization.ToString().AsSpan());
+        var auth = await _tokenValidator.ValidateBearerHeaderAsync(Request.Headers.Authorization.ToString(), cancellationToken);
         if (!auth.IsValid)
         {
             return Unauthorized(new { error = "unauthorized" });
@@ -62,6 +64,13 @@ public sealed class InternalDiagnosticsController : ControllerBase
             ? 0
             : _aimd.GetEffectiveGlobalMaxTps(snapshot.GlobalMaxTps, snapshot.SafetyMarginTps);
 
+        IReadOnlyDictionary<string, int>? upstreamReductions = _aimd switch
+        {
+            AimdCeilingController local => local.GetReductionSnapshot(),
+            RedisClusterAimdController cluster => cluster.GetReductionSnapshot(),
+            _ => null
+        };
+
         return Ok(new
         {
             activeConfigVersion = _snapshotProvider.ActiveConfigVersion,
@@ -70,9 +79,11 @@ public sealed class InternalDiagnosticsController : ControllerBase
             globalMaxTps = snapshot?.GlobalMaxTps ?? 0,
             effectiveGlobalMaxTps = effectiveMax,
             aimdReductionTps = _aimd.CurrentReductionTps,
+            aimdReductionByUpstream = upstreamReductions,
             circuitBreakerState = _circuitBreaker.CurrentState.ToString(),
             inAntiSplitBrainCooldown = _circuitBreaker.IsInCooldown,
-            activeReplicas = _replicaDiscovery.GetActiveReplicaCount()
+            activeReplicas = _replicaDiscovery.GetActiveReplicaCount(),
+            upstreamCircuitBreakers = _upstreamCircuitBreakers?.GetStates()
         });
     }
 
@@ -81,9 +92,9 @@ public sealed class InternalDiagnosticsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public IActionResult GetSnapshot()
+    public async Task<IActionResult> GetSnapshotAsync(CancellationToken cancellationToken)
     {
-        var auth = _tokenValidator.ValidateBearerHeader(Request.Headers.Authorization.ToString().AsSpan());
+        var auth = await _tokenValidator.ValidateBearerHeaderAsync(Request.Headers.Authorization.ToString(), cancellationToken);
         if (!auth.IsValid)
         {
             return Unauthorized(new { error = "unauthorized" });
@@ -110,6 +121,7 @@ public sealed class InternalDiagnosticsController : ControllerBase
             snapshot.GlobalMaxTps,
             snapshot.SafetyMarginTps,
             snapshot.LoadedAtUtc,
+            upstreams = snapshot.Upstreams,
             lanes = snapshot.Lanes.Select(l => new
             {
                 l.Id,
@@ -118,7 +130,9 @@ public sealed class InternalDiagnosticsController : ControllerBase
                 l.Enabled,
                 enforcementMode = l.EnforcementMode.ToString().ToLowerInvariant(),
                 l.AllowedClientIds,
-                l.Routes
+                l.Routes,
+                l.UpstreamId,
+                l.MaxTpsPerClient
             })
         });
     }

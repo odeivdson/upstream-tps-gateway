@@ -10,5 +10,6 @@ public interface IRateLimiter
     ValueTask<QuotaDecision> TryAcquireAsync(
         GatewaySnapshot snapshot,
         LaneConfig lane,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? clientId = null);
 }

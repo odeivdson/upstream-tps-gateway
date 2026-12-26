@@ -10,6 +10,12 @@ public interface IAimdController
     void RecordUpstreamStatus(int statusCode);
     int CurrentReductionTps { get; }
     int CurrentEffectiveMaxTps { get; }
+
+    int GetEffectiveGlobalMaxTps(string upstreamId, int configuredGlobalMaxTps, int safetyMarginTps) =>
+        GetEffectiveGlobalMaxTps(configuredGlobalMaxTps, safetyMarginTps);
+    void RecordUpstreamStatus(string upstreamId, int statusCode) =>
+        RecordUpstreamStatus(statusCode);
+    int GetReductionTps(string upstreamId) => CurrentReductionTps;
 }
 
 /// <summary>

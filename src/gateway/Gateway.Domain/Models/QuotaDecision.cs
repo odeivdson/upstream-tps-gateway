@@ -22,7 +22,8 @@ public enum QuotaDecisionKind
     DeniedGlobalLimit = 2,
     DeniedLaneDisabled = 3,
     DeniedLocalLimit = 4,
-    ShadowWouldRateLimit = 5
+    ShadowWouldRateLimit = 5,
+    DeniedClientQuota = 6
 }
 
 /// <summary>
