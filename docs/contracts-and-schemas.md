@@ -79,3 +79,16 @@ All metrics use stack-allocated `TagList` (zero-alloc) and are exported at `/met
 | `gw.upstream.ratelimit.remaining` | Histogram | `lane` | Observed `X-RateLimit-Remaining` header from upstream |
 | `gw.request.duration.ms` | Histogram | `lane`, `status`, `decision_source` | End-to-end gateway request latency (ms, explicit sub-5ms buckets) |
 | `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Upstream call duration (ms, explicit sub-5ms buckets) |
+
+---
+
+## 4. Control-Plane API (`/_internal/config`)
+
+Protected by `CONFIG_ADMIN_CLIENT_IDS` (defaults to `svc-readonly-ops`):
+
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/_internal/config/validate` | `POST` | Dry-run validation via `SnapshotValidator` (`200 OK` / `400 Bad Request`) |
+| `/_internal/config` | `PUT` | CAS update (`expectedPreviousVersion`) with history archival in `gateway_config_history` and instant reload (`200` / `400` / `409`) |
+| `/_internal/config/history?limit=20` | `GET` | Lists recent archived configuration versions sorted descending |
+| `/_internal/config/rollback/{version}` | `POST` | Creates a new monotonic version from a historical snapshot and reloads immediately (`200` / `404` / `409`) |
