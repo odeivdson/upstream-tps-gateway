@@ -31,6 +31,9 @@ jobs:
       - name: Run Unit Tests with Coverage
         run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --verbosity normal
 
+      - name: Run Integration Tests (Testcontainers Redis + MongoDB)
+        run: dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj --configuration Release --no-build --verbosity normal
+
       - name: Check Vulnerable .NET Packages
         run: dotnet list src/gateway/Gateway.slnx package --vulnerable --include-transitive
 
