@@ -13,6 +13,7 @@ public sealed class FastCircularWindowLimiter
 {
     private readonly long[] _slots;
     private readonly long _windowTicks;
+    private readonly long _ticksPerSecond;
     private readonly Func<long> _timestampProvider;
     private long _head;
 
@@ -29,8 +30,8 @@ public sealed class FastCircularWindowLimiter
         WindowMs = Math.Max(1, windowMs);
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
 
-        var freq = ticksPerSecondOverride ?? Stopwatch.Frequency;
-        _windowTicks = (long)((WindowMs / 1000.0) * freq);
+        _ticksPerSecond = ticksPerSecondOverride ?? Stopwatch.Frequency;
+        _windowTicks = (long)((WindowMs / 1000.0) * _ticksPerSecond);
 
         _slots = new long[Math.Max(1, Capacity)];
         Array.Fill(_slots, long.MinValue);
@@ -42,25 +43,66 @@ public sealed class FastCircularWindowLimiter
             return false;
 
         var now = _timestampProvider();
-        var head = Volatile.Read(ref _head);
-        var idx = (int)((ulong)head % (ulong)_slots.Length);
-        var oldestInSlot = Volatile.Read(ref _slots[idx]);
+        var len = _slots.Length;
+        var startHead = Volatile.Read(ref _head);
 
-        // Saida rapida sem spin: se o slot ainda esta dentro da janela, rejeita imediatamente
-        if (oldestInSlot != long.MinValue && (now - oldestInSlot) < _windowTicks)
+        // Retry CAS limitado ao tamanho do anel: evita falsos 429 sob contencao concorrente
+        // quando ainda existem slots vazios ou expirados no anel.
+        for (var attempt = 0; attempt < len; attempt++)
         {
-            return false;
+            var head = startHead + attempt;
+            var idx = (int)((ulong)head % (ulong)len);
+            var oldestInSlot = Volatile.Read(ref _slots[idx]);
+
+            if (oldestInSlot != long.MinValue && (now - oldestInSlot) < _windowTicks)
+            {
+                continue;
+            }
+
+            if (Interlocked.CompareExchange(ref _slots[idx], now, oldestInSlot) == oldestInSlot)
+            {
+                // Avanca _head monotonicamente para reduzir contencao nas proximas chamadas
+                long currentHead;
+                var nextHead = head + 1;
+                while ((currentHead = Volatile.Read(ref _head)) < nextHead)
+                {
+                    if (Interlocked.CompareExchange(ref _head, nextHead, currentHead) == currentHead)
+                        break;
+                }
+                return true;
+            }
         }
 
-        // CAS atomico no proprio slot antes de avancar _head: impede corrida em rajadas concorrentes
-        if (Interlocked.CompareExchange(ref _slots[idx], now, oldestInSlot) != oldestInSlot)
-        {
-            return false;
-        }
-
-        Interlocked.CompareExchange(ref _head, head + 1, head);
-        return true;
+        return false;
     }
 
-    public int RetryAfterSeconds => Math.Max(1, (int)Math.Ceiling(WindowMs / 1000.0));
+    public int GetRetryAfterMs()
+    {
+        if (Capacity <= 0)
+            return WindowMs;
+
+        var now = _timestampProvider();
+        var minRemainingTicks = long.MaxValue;
+        for (var i = 0; i < _slots.Length; i++)
+        {
+            var ts = Volatile.Read(ref _slots[i]);
+            if (ts == long.MinValue)
+                return 1;
+
+            var remaining = (ts + _windowTicks) - now;
+            if (remaining <= 0)
+                return 1;
+
+            if (remaining < minRemainingTicks)
+                minRemainingTicks = remaining;
+        }
+
+        if (minRemainingTicks == long.MaxValue)
+            return WindowMs;
+
+        var ms = (int)Math.Ceiling((minRemainingTicks * 1000.0) / _ticksPerSecond);
+        return Math.Clamp(ms, 1, WindowMs);
+    }
+
+    public int RetryAfterSeconds => Math.Max(1, (int)Math.Ceiling(GetRetryAfterMs() / 1000.0));
 }

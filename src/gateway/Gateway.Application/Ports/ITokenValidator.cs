@@ -12,4 +12,6 @@ public interface ITokenValidator
 {
     bool IsInitialized { get; }
     TokenValidationOutcome ValidateBearerHeader(ReadOnlySpan<char> authorizationHeader);
+    ValueTask<TokenValidationOutcome> ValidateBearerHeaderAsync(string? authorizationHeader, CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(ValidateBearerHeader(authorizationHeader is null ? ReadOnlySpan<char>.Empty : authorizationHeader.AsSpan()));
 }

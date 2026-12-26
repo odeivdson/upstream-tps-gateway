@@ -22,7 +22,8 @@ public enum QuotaDecisionKind
     DeniedGlobalLimit = 2,
     DeniedLaneDisabled = 3,
     DeniedLocalLimit = 4,
-    ShadowWouldRateLimit = 5
+    ShadowWouldRateLimit = 5,
+    DeniedClientQuota = 6
 }
 
 /// <summary>
@@ -34,4 +35,5 @@ public readonly record struct QuotaDecision(
     QuotaDecisionKind Kind,
     int RemainingInWindow,
     int RetryAfterSeconds,
-    string DecisionHeaderValue);
+    string DecisionHeaderValue,
+    int RetryAfterMs = 0);

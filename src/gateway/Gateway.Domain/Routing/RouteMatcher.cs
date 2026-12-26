@@ -33,30 +33,52 @@ public sealed class RouteMatcher
     /// </summary>
     public LaneConfig Match(ReadOnlySpan<char> method, ReadOnlySpan<char> requestPath)
     {
+        var result = MatchDetailed(method, requestPath);
+        return result.Lane;
+    }
+
+    /// <summary>
+    /// Resolve a lane indicando quando o path casou com um prefixo configurado
+    /// mas o metodo HTTP nao e permitido para esse prefixo (evita bypass via lane default).
+    /// Zero alocacoes por requisicao no hot path.
+    /// </summary>
+    public RouteMatchResult MatchDetailed(ReadOnlySpan<char> method, ReadOnlySpan<char> requestPath)
+    {
         var normalizedPath = TrimTrailingSlash(requestPath);
         if (normalizedPath.IsEmpty)
         {
             normalizedPath = "/".AsSpan();
         }
 
+        LaneConfig? prefixMatchedLane = null;
+
         for (var i = 0; i < _routes.Length; i++)
         {
             ref readonly var route = ref _routes[i];
 
-            if (!route.IsWildcardMethod &&
-                !method.Equals(route.Method.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            if (!IsPrefixMatch(normalizedPath, route.NormalizedPrefix.AsSpan()))
             {
                 continue;
             }
 
-            if (IsPrefixMatch(normalizedPath, route.NormalizedPrefix.AsSpan()))
+            if (route.IsWildcardMethod ||
+                method.Equals(route.Method.AsSpan(), StringComparison.OrdinalIgnoreCase))
             {
-                return route.Lane;
+                return new RouteMatchResult(route.Lane, IsMethodNotAllowed: false);
             }
+
+            prefixMatchedLane ??= route.Lane;
         }
 
-        return _defaultLane;
+        if (prefixMatchedLane is not null)
+        {
+            return new RouteMatchResult(prefixMatchedLane, IsMethodNotAllowed: true);
+        }
+
+        return new RouteMatchResult(_defaultLane, IsMethodNotAllowed: false);
     }
+
+    public readonly record struct RouteMatchResult(LaneConfig Lane, bool IsMethodNotAllowed);
 
     public static string NormalizePathPrefix(string pathPrefix)
     {
@@ -66,6 +88,12 @@ public sealed class RouteMatcher
         var trimmed = pathPrefix.Trim();
         if (!trimmed.StartsWith('/'))
             trimmed = "/" + trimmed;
+
+        // Colapsa barras consecutivas ("//" -> "/")
+        while (trimmed.Contains("//", StringComparison.Ordinal))
+        {
+            trimmed = trimmed.Replace("//", "/", StringComparison.Ordinal);
+        }
 
         if (trimmed.Length > 1)
             trimmed = trimmed.TrimEnd('/');

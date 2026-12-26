@@ -137,11 +137,13 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
 
     public async Task WaitForConfigVersionAsync(long expectedVersion)
     {
-        var token = await GetTokenAsync("svc-readonly-ops", "ops-secret-dev");
+        var opsSecret = Environment.GetEnvironmentVariable("OPS_CLIENT_SECRET")
+            ?? throw new InvalidOperationException("OPS_CLIENT_SECRET environment variable must be set for E2E tests.");
+        var token = await GetTokenAsync("svc-readonly-ops", opsSecret);
         var deadline = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < deadline)
         {
-            var resp = await SendGatewayRequestAsync(HttpMethod.Get, "/_internal/status", token);
+            using var resp = await SendGatewayRequestAsync(HttpMethod.Get, "/_internal/status", token);
             if (resp.IsSuccessStatusCode)
             {
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -206,7 +208,10 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
             UseShellExecute = false
         };
         using var proc = Process.Start(psi)!;
-        await proc.WaitForExitAsync();
+        // Drena stdout/stderr em paralelo antes de WaitForExitAsync para evitar deadlock de pipe
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync());
         return proc.ExitCode;
     }
 }

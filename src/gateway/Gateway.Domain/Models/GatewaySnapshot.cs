@@ -17,6 +17,11 @@ public sealed class GatewaySnapshot
     public IReadOnlyDictionary<string, LaneConfig> LanesById { get; }
     public LaneConfig DefaultLane { get; }
     public RouteMatcher RouteMatcher { get; }
+    public long? PreviousConfigVersion { get; }
+    public string? UpdatedBy { get; }
+    public string? UpdatedAt { get; }
+    public IReadOnlyList<UpstreamConfig> Upstreams { get; }
+    public IReadOnlyDictionary<string, UpstreamConfig> UpstreamsById { get; }
 
     public GatewaySnapshot(
         long configVersion,
@@ -25,7 +30,11 @@ public sealed class GatewaySnapshot
         int safetyMarginTps,
         DateTimeOffset loadedAtUtc,
         IReadOnlyList<LaneConfig> lanes,
-        RouteMatcher routeMatcher)
+        RouteMatcher routeMatcher,
+        long? previousConfigVersion = null,
+        string? updatedBy = null,
+        string? updatedAt = null,
+        IReadOnlyList<UpstreamConfig>? upstreams = null)
     {
         ConfigVersion = configVersion;
         ConfigHash = configHash;
@@ -34,6 +43,9 @@ public sealed class GatewaySnapshot
         LoadedAtUtc = loadedAtUtc;
         Lanes = lanes;
         RouteMatcher = routeMatcher;
+        PreviousConfigVersion = previousConfigVersion;
+        UpdatedBy = updatedBy;
+        UpdatedAt = updatedAt;
 
         var dict = new Dictionary<string, LaneConfig>(lanes.Count, StringComparer.OrdinalIgnoreCase);
         LaneConfig? defaultLane = null;
@@ -48,5 +60,19 @@ public sealed class GatewaySnapshot
 
         LanesById = dict;
         DefaultLane = defaultLane ?? throw new ArgumentException("Snapshot must contain a 'default' lane.", nameof(lanes));
+
+        var effectiveUpstreams = upstreams is { Count: > 0 }
+            ? upstreams
+            : Array.Empty<UpstreamConfig>();
+        var upDict = new Dictionary<string, UpstreamConfig>(effectiveUpstreams.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var up in effectiveUpstreams)
+        {
+            upDict[up.Id] = up;
+        }
+        Upstreams = effectiveUpstreams;
+        UpstreamsById = upDict;
     }
+
+    public UpstreamConfig? ResolveUpstream(LaneConfig lane) =>
+        UpstreamsById.TryGetValue(lane.UpstreamId, out var upstream) ? upstream : null;
 }

@@ -11,4 +11,7 @@ public interface IGatewayTelemetry
     void RecordSnapshotReloadFailure(string reason);
     void RecordUpstreamDuration(string laneId, int statusCode, double durationMs);
     void RecordUpstreamRateLimitRemaining(string laneId, int remaining);
+    void RecordRedisEvalDuration(string upstreamId, double durationMs, bool succeeded) { }
+    void RecordQueueWait(string laneId, double waitMs, bool queueFull) { }
+    void RecordUpstreamCircuitState(string upstreamId, int state) { }
 }

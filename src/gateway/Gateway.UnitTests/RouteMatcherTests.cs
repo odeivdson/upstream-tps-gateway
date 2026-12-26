@@ -77,4 +77,26 @@ public sealed class RouteMatcherTests
         Assert.Equal("payments-instant", matched.Id);
         Assert.Equal(0, after - before);
     }
+
+    [Fact]
+    public void MatchDetailed_Should_Return_MethodNotAllowed_When_Prefix_Matches_But_Verb_Does_Not()
+    {
+        var snapshot = BuildTestSnapshot();
+
+        var result = snapshot.RouteMatcher.MatchDetailed("DELETE".AsSpan(), "/api/v1/orders/42".AsSpan());
+        Assert.False(result.IsMethodNotAllowed); // orders uses "*"
+
+        var raw = new RawGatewayConfig(
+            1, "h", 25, 0,
+            [
+                new RawLaneConfig("payments", 10, 1, true, "enforce", ["svc-payments-client"],
+                    [new RawRouteRule("POST", "/api/v1/payments"), new RawRouteRule("GET", "/api/v1/payments")]),
+                new RawLaneConfig("default", 5, 999, true, "enforce", [], [])
+            ]);
+        var restricted = SnapshotValidator.ValidateAndBuild(raw, DateTimeOffset.UtcNow).Snapshot!;
+
+        var deletePayments = restricted.RouteMatcher.MatchDetailed("DELETE".AsSpan(), "/api/v1/payments/123".AsSpan());
+        Assert.True(deletePayments.IsMethodNotAllowed);
+        Assert.Equal("payments", deletePayments.Lane.Id);
+    }
 }

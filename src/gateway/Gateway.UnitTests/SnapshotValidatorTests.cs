@@ -44,7 +44,7 @@ public sealed class SnapshotValidatorTests
 
         Assert.False(result.IsValid);
         Assert.Null(result.Snapshot);
-        Assert.Contains("exceeds globalMaxTps", result.ErrorMessage);
+        Assert.Contains("exceeds effective ceiling", result.ErrorMessage);
     }
 
     [Fact]
@@ -109,5 +109,15 @@ public sealed class SnapshotValidatorTests
 
         Assert.False(result.IsValid);
         Assert.Contains("enforcementMode", result.ErrorMessage);
+    }
+
+    [Fact]
+    public void ValidateAndBuild_Should_Reject_When_SumBaseTps_Exceeds_GlobalMax_Minus_SafetyMargin()
+    {
+        var raw = CreateValidRawConfig(globalMaxTps: 25) with { SafetyMarginTps = 5 }; // effective ceiling = 20 < sum 25
+        var result = SnapshotValidator.ValidateAndBuild(raw, DateTimeOffset.UtcNow);
+
+        Assert.False(result.IsValid);
+        Assert.Contains("effective ceiling", result.ErrorMessage);
     }
 }

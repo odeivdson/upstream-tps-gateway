@@ -30,28 +30,41 @@ public static class LocalQuotaCalculator
         GatewaySnapshot snapshot,
         int effectiveGlobalMaxTps,
         int replicaCount,
-        int overflowWindowMs = DefaultOverflowWindowMs)
+        int overflowWindowMs = DefaultOverflowWindowMs,
+        string? upstreamId = null)
     {
         var safeReplicas = Math.Max(1, replicaCount);
         var safeGlobal = Math.Max(1, effectiveGlobalMaxTps);
         var instanceMaxTps = Math.Max(1, safeGlobal / safeReplicas);
         var safeOverflowMs = Math.Max(StandardWindowMs, overflowWindowMs);
 
+        var scopedLanes = string.IsNullOrWhiteSpace(upstreamId)
+            ? snapshot.Lanes
+            : snapshot.Lanes
+                .Where(l => string.Equals(
+                    string.IsNullOrWhiteSpace(l.UpstreamId) ? UpstreamConfig.DefaultUpstreamId : l.UpstreamId,
+                    upstreamId,
+                    StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
         var result = new Dictionary<string, LocalLaneQuota>(
-            snapshot.Lanes.Count,
+            scopedLanes.Count,
             StringComparer.OrdinalIgnoreCase);
 
         var allocations = new Dictionary<string, int>(
-            snapshot.Lanes.Count,
+            scopedLanes.Count,
             StringComparer.OrdinalIgnoreCase);
 
-        var categorized = snapshot.Lanes
+        var categorized = scopedLanes
             .Where(l => !string.Equals(l.Id, LaneConfig.DefaultLaneId, StringComparison.OrdinalIgnoreCase) && l.Enabled)
             .OrderBy(l => l.Priority)
             .ThenByDescending(l => l.BaseTps)
             .ToList();
 
-        foreach (var lane in snapshot.Lanes)
+        var scopedDefaultLane = scopedLanes.FirstOrDefault(l =>
+            string.Equals(l.Id, LaneConfig.DefaultLaneId, StringComparison.OrdinalIgnoreCase));
+
+        foreach (var lane in scopedLanes)
         {
             if (!lane.Enabled)
             {
@@ -65,12 +78,12 @@ public static class LocalQuotaCalculator
 
         var remaining = instanceMaxTps;
 
-        // 1. Reserva baixa para a lane default apenas se houver folga (> 1 TPS na instancia)
-        if (snapshot.DefaultLane.Enabled)
+        // 1. Reserva baixa para a lane default apenas se pertencer ao escopo e houver folga (> 1 TPS)
+        if (scopedDefaultLane is { Enabled: true })
         {
-            if (instanceMaxTps >= 2 && snapshot.DefaultLane.BaseTps > 0)
+            if (instanceMaxTps >= 2 && scopedDefaultLane.BaseTps > 0)
             {
-                allocations[snapshot.DefaultLane.Id] = 1;
+                allocations[scopedDefaultLane.Id] = 1;
                 remaining -= 1;
             }
         }

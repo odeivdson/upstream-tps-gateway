@@ -22,6 +22,7 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
     private readonly string _instanceId;
     private readonly int _fallbackReplicaCount;
     private readonly int _publishIntervalMs;
+    private readonly RedisClusterAimdController? _clusterAimd;
 
     private int _lastValidReplicaCount;
 
@@ -39,6 +40,7 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
         _snapshotProvider = snapshotProvider;
         _circuitBreaker = circuitBreaker;
         _aimd = aimd;
+        _clusterAimd = aimd as RedisClusterAimdController;
         _logger = logger;
         _instanceId = instanceId;
         _fallbackReplicaCount = Math.Max(1, fallbackReplicaCount);
@@ -68,23 +70,40 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
             var nowMs = await GetRedisServerTimeMsAsync(db);
             var cutoff = nowMs - 1000;
 
-            // 1. Heartbeat desta instancia (TTL = 3s) + contagem de replicas ativas via SET/SCAN leve
+            // 1. Heartbeat desta instancia (TTL = 3s) + indice com TTL de 5m
             var heartbeatKey = $"gw:instances:{_instanceId}";
-            await db.StringSetAsync(heartbeatKey, nowMs.ToString(), TimeSpan.FromSeconds(3));
-            await db.SetAddAsync("gw:instances:index", _instanceId);
+            var batch = db.CreateBatch();
+            var setHbTask = batch.StringSetAsync(heartbeatKey, nowMs.ToString(), TimeSpan.FromSeconds(3));
+            var addIdxTask = batch.SetAddAsync("gw:instances:index", _instanceId);
+            var expireIdxTask = batch.KeyExpireAsync("gw:instances:index", TimeSpan.FromMinutes(5));
+            batch.Execute();
+            await Task.WhenAll(setHbTask, addIdxTask, expireIdxTask);
 
             var members = await db.SetMembersAsync("gw:instances:index");
-            var activeReplicas = 0;
-            foreach (var member in members)
+            var existBatch = db.CreateBatch();
+            var existTasks = new (RedisValue Member, Task<bool> Exists)[members.Length];
+            for (var i = 0; i < members.Length; i++)
             {
-                if (await db.KeyExistsAsync($"gw:instances:{member}"))
+                existTasks[i] = (members[i], existBatch.KeyExistsAsync($"gw:instances:{members[i]}"));
+            }
+            existBatch.Execute();
+
+            var activeReplicas = 0;
+            var removeTasks = new List<Task>();
+            foreach (var (member, existsTask) in existTasks)
+            {
+                if (await existsTask)
                 {
                     activeReplicas++;
                 }
                 else
                 {
-                    await db.SetRemoveAsync("gw:instances:index", member);
+                    removeTasks.Add(db.SetRemoveAsync("gw:instances:index", member));
                 }
+            }
+            if (removeTasks.Count > 0)
+            {
+                await Task.WhenAll(removeTasks);
             }
 
             if (activeReplicas > 0)
@@ -92,14 +111,20 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
                 Volatile.Write(ref _lastValidReplicaCount, activeReplicas);
             }
 
+            if (_clusterAimd is not null)
+            {
+                await _clusterAimd.SyncAllFromRedisAsync(cancellationToken);
+            }
+
             var snapshot = _snapshotProvider.GetCurrentSnapshot();
             if (snapshot is null)
                 return;
 
-            // 2. Publica status global online (gw:status:global)
+            // 2. Publica status global online (gw:status:global) e status por instancia (gw:status:instances:{id})
             var effectiveMax = _aimd.GetEffectiveGlobalMaxTps(snapshot.GlobalMaxTps, snapshot.SafetyMarginTps);
             var globalPayload = JsonSerializer.Serialize(new
             {
+                instanceId = _instanceId,
                 globalMaxTps = snapshot.GlobalMaxTps,
                 effectiveGlobalMaxTps = effectiveMax,
                 activeConfigVersion = _snapshotProvider.ActiveConfigVersion,
@@ -110,17 +135,25 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
                 updatedAtUtc = DateTimeOffset.UtcNow
             });
 
-            await db.StringSetAsync("gw:status:global", globalPayload, TimeSpan.FromSeconds(5));
-
-            // 3. Publica status online por lane (gw:status:lanes)
-            var laneStatuses = new List<object>(snapshot.Lanes.Count);
-            foreach (var lane in snapshot.Lanes)
+            // 3. Consulta contagens por lane em batch (Exclude.Start para casar com eviction <= cutoff do Lua)
+            var laneBatch = db.CreateBatch();
+            var laneCountTasks = new Task<long>[snapshot.Lanes.Count];
+            for (var i = 0; i < snapshot.Lanes.Count; i++)
             {
-                var currentCount = (int)await db.SortedSetLengthAsync(
-                    $"gw:win:lane:{lane.Id}",
+                laneCountTasks[i] = laneBatch.SortedSetLengthAsync(
+                    $"gw:win:lane:{snapshot.Lanes[i].Id}",
                     cutoff,
-                    double.PositiveInfinity);
+                    double.PositiveInfinity,
+                    Exclude.Start);
+            }
+            laneBatch.Execute();
+            await Task.WhenAll(laneCountTasks);
 
+            var laneStatuses = new List<object>(snapshot.Lanes.Count);
+            for (var i = 0; i < snapshot.Lanes.Count; i++)
+            {
+                var lane = snapshot.Lanes[i];
+                var currentCount = (int)laneCountTasks[i].Result;
                 var borrowed = Math.Max(0, currentCount - lane.BaseTps);
                 laneStatuses.Add(new
                 {
@@ -135,7 +168,13 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
             }
 
             var lanesPayload = JsonSerializer.Serialize(laneStatuses);
-            await db.StringSetAsync("gw:status:lanes", lanesPayload, TimeSpan.FromSeconds(5));
+
+            var pubBatch = db.CreateBatch();
+            var p1 = pubBatch.StringSetAsync($"gw:status:instances:{_instanceId}", globalPayload, TimeSpan.FromSeconds(5));
+            var p2 = pubBatch.StringSetAsync("gw:status:global", globalPayload, TimeSpan.FromSeconds(5));
+            var p3 = pubBatch.StringSetAsync("gw:status:lanes", lanesPayload, TimeSpan.FromSeconds(5));
+            pubBatch.Execute();
+            await Task.WhenAll(p1, p2, p3);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -152,9 +191,13 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
         try
         {
             var endpoints = _redis.GetEndPoints();
-            if (endpoints.Length > 0)
+            foreach (var ep in endpoints)
             {
-                var serverTime = await _redis.GetServer(endpoints[0]).TimeAsync();
+                var server = _redis.GetServer(ep);
+                if (!server.IsConnected)
+                    continue;
+
+                var serverTime = await server.TimeAsync();
                 return new DateTimeOffset(serverTime, TimeSpan.Zero).ToUnixTimeMilliseconds();
             }
         }

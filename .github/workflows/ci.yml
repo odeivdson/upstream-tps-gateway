@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ main, master ]
@@ -10,28 +13,55 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Restore & Build .NET Solution
         run: dotnet build src/gateway/Gateway.slnx --configuration Release
 
-      - name: Run Unit Tests
-        run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --verbosity normal
+      - name: Run Unit Tests with Coverage
+        run: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage/unit --verbosity normal
+
+      - name: Run Integration Tests with Coverage (Testcontainers Redis + MongoDB)
+        run: dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage/integration --verbosity normal
+
+      - name: Enforce Combined Line Coverage Gate (>= 90%)
+        run: python3 scripts/check-coverage.py 90 "coverage/**/coverage.cobertura.xml"
+
+      - name: Fail on Vulnerable .NET Packages
+        run: |
+          dotnet list src/gateway/Gateway.slnx package --vulnerable --include-transitive --format json > nuget-vuln.json
+          python3 -c '
+          import json, sys
+          data = json.load(open("nuget-vuln.json"))
+          found = []
+          for p in data.get("projects", []):
+              for fw in p.get("frameworks", []):
+                  for key in ("topLevelPackages", "transitivePackages"):
+                      for pkg in fw.get(key, []):
+                          for adv in pkg.get("vulnerabilities", []):
+                              found.append((p["path"], pkg["id"], pkg["resolvedVersion"], adv["severity"], adv["advisoryurl"]))
+          if found:
+              for f in found: print("VULN:", f, file=sys.stderr)
+              sys.exit(1)
+          print("OK: 0 vulnerable .NET packages")
+          '
 
       - name: Build Fornecedor (NestJS)
         working-directory: src/fornecedor
-        run: npm ci && npm run build
+        run: npm ci --ignore-scripts && npm run build
 
       - name: Build App-Client (NestJS)
         working-directory: src/app-client
-        run: npm ci && npm run build
+        run: npm ci --ignore-scripts && npm run build

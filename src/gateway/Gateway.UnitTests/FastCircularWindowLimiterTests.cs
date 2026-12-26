@@ -72,7 +72,7 @@ public sealed class FastCircularWindowLimiterTests
     }
 
     [Fact]
-    public async Task TryAcquire_ConcurrentBurst_Should_Never_Exceed_Capacity()
+    public async Task TryAcquire_ConcurrentBurst_Should_Grant_Exact_Capacity_Without_False_Rejections()
     {
         var limiter = new FastCircularWindowLimiter(capacity: 5, windowMs: 1000);
 
@@ -80,6 +80,24 @@ public sealed class FastCircularWindowLimiterTests
             .Select(_ => Task.Run(() => limiter.TryAcquire()));
         var results = await Task.WhenAll(tasks);
 
-        Assert.InRange(results.Count(x => x), 1, 5);
+        Assert.Equal(5, results.Count(x => x));
+    }
+
+    [Fact]
+    public void GetRetryAfterMs_Should_Reflect_Exact_Remaining_Window()
+    {
+        const long freq = 1000;
+        long now = 10_000;
+
+        var limiter = new FastCircularWindowLimiter(
+            capacity: 1,
+            windowMs: 1000,
+            timestampProvider: () => now,
+            ticksPerSecondOverride: freq);
+
+        Assert.True(limiter.TryAcquire());
+        now += 750;
+        Assert.Equal(250, limiter.GetRetryAfterMs());
+        Assert.Equal(1, limiter.RetryAfterSeconds);
     }
 }

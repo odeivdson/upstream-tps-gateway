@@ -1,0 +1,51 @@
+schema_version: "1.0"
+project:
+  name: upstream-tps-gateway
+  type: hexagonal-api-gateway
+  primary_language: csharp
+  target_framework: net10.0
+  secondary_stacks:
+    - nodejs-22-nestjs-10
+    - redis-7-lua
+    - mongodb-7
+    - keycloak-25
+
+paths:
+  solution: src/gateway/Gateway.slnx
+  domain: src/gateway/Gateway.Domain
+  application: src/gateway/Gateway.Application
+  infrastructure: src/gateway/Gateway.Infrastructure
+  api: src/gateway/Gateway.Api
+  unit_tests: src/gateway/Gateway.UnitTests
+  integration_tests: src/gateway/Gateway.IntegrationTests
+  e2e_tests: tests/e2e/Gateway.E2E.Tests
+  simulators:
+    - src/fornecedor
+    - src/app-client
+  contracts: docs/contracts-and-schemas.md
+  adrs: docs/adr
+  sre_deploy: deploy
+
+commands:
+  build: dotnet build src/gateway/Gateway.slnx --configuration Release
+  test_unit: dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage/unit
+  test_integration: dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory ./coverage/integration
+  coverage_gate: python3 scripts/check-coverage.py 90 "coverage/**/coverage.cobertura.xml"
+  vuln_scan: dotnet list src/gateway/Gateway.slnx package --vulnerable --include-transitive
+  build_fornecedor: cd src/fornecedor && npm ci --ignore-scripts && npm run build
+  build_app_client: cd src/app-client && npm ci --ignore-scripts && npm run build
+
+quality_gates:
+  min_combined_line_coverage_percent: 90
+  require_zero_vulnerable_packages: true
+  ci_workflow: .github/workflows/ci.yml
+
+runtime:
+  public_port: 8080
+  management_port: 9090
+  health_live: /health/live
+  health_ready: /health/ready
+  metrics_endpoint: /metrics
+  config_invalidate_channel: gw:config:invalidate
+  docker_compose: docker-compose.yml
+  env_template: .env.example

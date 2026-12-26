@@ -56,12 +56,20 @@ export class LoadRunnerService implements OnModuleInit {
     }
   }
 
+  private requireSecret(envName: string): string {
+    const val = process.env[envName];
+    if (!val) {
+      throw new Error(`Missing required environment variable: ${envName}`);
+    }
+    return val;
+  }
+
   private async runDefaultSimulation() {
     const profiles: ServiceProfile[] = [
-      { name: 'payments-p1', clientId: 'svc-payments-client', clientSecret: 'payments-secret-dev', method: 'POST', path: '/api/v1/payments', targetTps: 10 },
-      { name: 'orders-p2', clientId: 'svc-orders-client', clientSecret: 'orders-secret-dev', method: 'GET', path: '/api/v1/orders', targetTps: 10 },
-      { name: 'customers-p3', clientId: 'svc-customers-client', clientSecret: 'customers-secret-dev', method: 'GET', path: '/api/v1/customers', targetTps: 8 },
-      { name: 'default-uncat', clientId: 'svc-customers-client', clientSecret: 'customers-secret-dev', method: 'GET', path: '/api/v1/uncategorized/ping', targetTps: 6 },
+      { name: 'payments-p1', clientId: 'svc-payments-client', clientSecret: this.requireSecret('PAYMENTS_CLIENT_SECRET'), method: 'POST', path: '/api/v1/payments', targetTps: 10 },
+      { name: 'orders-p2', clientId: 'svc-orders-client', clientSecret: this.requireSecret('ORDERS_CLIENT_SECRET'), method: 'GET', path: '/api/v1/orders', targetTps: 10 },
+      { name: 'customers-p3', clientId: 'svc-customers-client', clientSecret: this.requireSecret('CUSTOMERS_CLIENT_SECRET'), method: 'GET', path: '/api/v1/customers', targetTps: 8 },
+      { name: 'default-uncat', clientId: 'svc-customers-client', clientSecret: this.requireSecret('CUSTOMERS_CLIENT_SECRET'), method: 'GET', path: '/api/v1/uncategorized/ping', targetTps: 6 },
     ];
 
     console.log(`[app-client] Starting concurrent load simulation against ${this.gatewayBaseUrl}`);

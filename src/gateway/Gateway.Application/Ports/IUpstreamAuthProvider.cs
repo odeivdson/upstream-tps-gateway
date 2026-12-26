@@ -9,4 +9,13 @@ namespace Gateway.Application.Ports;
 public interface IUpstreamAuthProvider
 {
     void ApplyOutboundAuth(HttpRequestMessage upstreamRequest, LaneConfig lane);
+    ValueTask ApplyOutboundAuthAsync(
+        HttpRequestMessage upstreamRequest,
+        LaneConfig lane,
+        UpstreamConfig? upstream,
+        CancellationToken cancellationToken = default)
+    {
+        ApplyOutboundAuth(upstreamRequest, lane);
+        return ValueTask.CompletedTask;
+    }
 }

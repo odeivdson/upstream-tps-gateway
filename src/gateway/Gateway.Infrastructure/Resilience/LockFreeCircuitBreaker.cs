@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+
 namespace Gateway.Infrastructure.Resilience;
 
 public enum CircuitState
@@ -9,41 +11,48 @@ public enum CircuitState
 
 /// <summary>
 /// Circuit breaker lock-free implementado exclusivamente com Volatile/Interlocked e Environment.TickCount64.
-/// - Closed (0) -> Open (1) apos N falhas consecutivas ou timeout curto do Redis.
+/// - Closed (0) -> Open (1) apos N falhas consecutivas ou timeout curto.
 /// - Open (1) -> HalfOpen (2) apos openDurationMs, permitindo apenas 1 requisicao de sondagem (CompareExchange).
-/// - HalfOpen (2) -> Closed (0) ativa janela de cooldown anti-split-brain (cooldownMs) para evitar
-///   que o saldo residual do limitador local se some a janela zerada do Redis.
+/// - HalfOpen (2) -> Closed (0) ativa janela de cooldown anti-split-brain (cooldownMs).
+/// Emite logs estruturados em todas as transicoes de estado.
 /// </summary>
 public sealed class LockFreeCircuitBreaker
 {
     private readonly int _failureThreshold;
     private readonly long _openDurationMs;
     private readonly long _cooldownMs;
+    private readonly long _probeLeaseMs;
     private readonly Func<long> _tickProvider;
+    private readonly ILogger? _logger;
+    private readonly string _name;
 
     private int _state = (int)CircuitState.Closed;
     private int _consecutiveFailures;
     private long _openedUntilTick;
     private int _halfOpenProbeInFlight;
+    private long _probeStartedTick;
     private long _cooldownUntilTick;
 
     public LockFreeCircuitBreaker(
         int failureThreshold = 3,
         long openDurationMs = 5000,
         long cooldownMs = 1000,
-        Func<long>? tickProvider = null)
+        Func<long>? tickProvider = null,
+        long probeLeaseMs = 5000,
+        ILogger? logger = null,
+        string name = "redis")
     {
         _failureThreshold = Math.Max(1, failureThreshold);
         _openDurationMs = Math.Max(100, openDurationMs);
         _cooldownMs = Math.Max(0, cooldownMs);
+        _probeLeaseMs = Math.Max(100, probeLeaseMs);
         _tickProvider = tickProvider ?? (() => Environment.TickCount64);
+        _logger = logger;
+        _name = name;
     }
 
+    public string Name => _name;
     public CircuitState CurrentState => (CircuitState)Volatile.Read(ref _state);
-
-    /// <summary>
-    /// Indica se o circuito acabou de fechar e esta na janela de protecao anti-split-brain.
-    /// </summary>
     public bool IsInCooldown => _tickProvider() < Volatile.Read(ref _cooldownUntilTick);
 
     public bool TryEnter(out bool isHalfOpenProbe)
@@ -56,16 +65,16 @@ public sealed class LockFreeCircuitBreaker
             return true;
         }
 
+        var now = _tickProvider();
+
         if (state == CircuitState.Open)
         {
-            var now = _tickProvider();
             if (now < Volatile.Read(ref _openedUntilTick))
             {
                 isHalfOpenProbe = false;
                 return false;
             }
 
-            // Transicao atomica Open -> HalfOpen com revalidacao anti-TOCTOU
             if (Interlocked.CompareExchange(ref _state, (int)CircuitState.HalfOpen, (int)CircuitState.Open) == (int)CircuitState.Open)
             {
                 if (_tickProvider() < Volatile.Read(ref _openedUntilTick))
@@ -74,12 +83,31 @@ public sealed class LockFreeCircuitBreaker
                     isHalfOpenProbe = false;
                     return false;
                 }
+
+                _logger?.LogInformation("CircuitBreaker '{Name}' transitioned Open -> HalfOpen.", _name);
             }
         }
 
-        // Em HalfOpen, apenas 1 thread vence o CompareExchange para sondar o Redis
         if (Interlocked.CompareExchange(ref _halfOpenProbeInFlight, 1, 0) == 0)
         {
+            if ((CircuitState)Volatile.Read(ref _state) != CircuitState.HalfOpen)
+            {
+                Volatile.Write(ref _halfOpenProbeInFlight, 0);
+                isHalfOpenProbe = false;
+                return false;
+            }
+
+            Volatile.Write(ref _probeStartedTick, now);
+            isHalfOpenProbe = true;
+            return true;
+        }
+
+        var started = Volatile.Read(ref _probeStartedTick);
+        if (started > 0 && (now - started) >= _probeLeaseMs &&
+            (CircuitState)Volatile.Read(ref _state) == CircuitState.HalfOpen &&
+            Interlocked.CompareExchange(ref _probeStartedTick, now, started) == started)
+        {
+            _logger?.LogWarning("CircuitBreaker '{Name}' reclaimed orphaned HalfOpen probe after {LeaseMs}ms.", _name, _probeLeaseMs);
             isHalfOpenProbe = true;
             return true;
         }
@@ -94,11 +122,19 @@ public sealed class LockFreeCircuitBreaker
 
         if (wasHalfOpenProbe)
         {
-            // Ativa cooldown anti-split-brain antes de reabrir o circuito para o trafego normal
             Volatile.Write(ref _cooldownUntilTick, _tickProvider() + _cooldownMs);
             Volatile.Write(ref _state, (int)CircuitState.Closed);
+            Volatile.Write(ref _probeStartedTick, 0);
             Volatile.Write(ref _halfOpenProbeInFlight, 0);
+            _logger?.LogInformation("CircuitBreaker '{Name}' transitioned HalfOpen -> Closed (cooldownMs={CooldownMs}).", _name, _cooldownMs);
         }
+    }
+
+    public void ReleaseHalfOpenProbe()
+    {
+        Volatile.Write(ref _probeStartedTick, 0);
+        Volatile.Write(ref _halfOpenProbeInFlight, 0);
+        _logger?.LogDebug("CircuitBreaker '{Name}' released cancelled HalfOpen probe.", _name);
     }
 
     public void RecordFailure(bool wasHalfOpenProbe)
@@ -107,15 +143,20 @@ public sealed class LockFreeCircuitBreaker
         {
             Volatile.Write(ref _openedUntilTick, _tickProvider() + _openDurationMs);
             Volatile.Write(ref _state, (int)CircuitState.Open);
+            Volatile.Write(ref _probeStartedTick, 0);
             Volatile.Write(ref _halfOpenProbeInFlight, 0);
+            _logger?.LogWarning("CircuitBreaker '{Name}' transitioned HalfOpen -> Open (openDurationMs={OpenDurationMs}).", _name, _openDurationMs);
             return;
         }
 
         var failures = Interlocked.Increment(ref _consecutiveFailures);
         if (failures >= _failureThreshold)
         {
-            Volatile.Write(ref _openedUntilTick, _tickProvider() + _openDurationMs);
-            Interlocked.CompareExchange(ref _state, (int)CircuitState.Open, (int)CircuitState.Closed);
+            if (Interlocked.CompareExchange(ref _state, (int)CircuitState.Open, (int)CircuitState.Closed) == (int)CircuitState.Closed)
+            {
+                Volatile.Write(ref _openedUntilTick, _tickProvider() + _openDurationMs);
+                _logger?.LogWarning("CircuitBreaker '{Name}' transitioned Closed -> Open after {Failures} consecutive failures (openDurationMs={OpenDurationMs}).", _name, failures, _openDurationMs);
+            }
         }
     }
 }
