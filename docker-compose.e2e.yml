@@ -25,3 +25,5 @@ services:
   gateway:
     environment:
       ALLOW_SIMULATE_HEADERS: "true"
+      UPSTREAM_REQUIRE_HTTPS: "false"
+      UPSTREAM_BLOCK_INTERNAL_IPS: "false"

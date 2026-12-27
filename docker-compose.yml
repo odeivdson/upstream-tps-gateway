@@ -20,7 +20,13 @@ services:
           'CONFIG_ADMIN_CLIENT_SECRET'; do
           pat="\$${env.$${pair}}"
           val="$${!pair}"
-          content="$${content//"$$pat"/$$val}"
+          if [[ "$$val" == *[[:cntrl:]]* ]]; then
+            echo "ERROR: $$pair must not contain control characters." >&2
+            exit 1
+          fi
+          escaped="$${val//\\/\\\\}"
+          escaped="$${escaped//\"/\\\"}"
+          content="$${content//"$$pat"/$$escaped}"
         done
         printf '%s' "$$content" > "$$out"
         exec /opt/keycloak/bin/kc.sh start-dev --import-realm --health-enabled=true

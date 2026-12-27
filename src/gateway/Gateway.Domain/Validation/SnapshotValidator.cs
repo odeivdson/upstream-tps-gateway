@@ -310,24 +310,8 @@ public static partial class SnapshotValidator
         return SnapshotValidationResult.Success(snapshot);
     }
 
-    private static bool IsDisallowedLiteralIp(System.Net.IPAddress ip)
-    {
-        if (System.Net.IPAddress.IsLoopback(ip) ||
-            ip.Equals(System.Net.IPAddress.Any) ||
-            ip.Equals(System.Net.IPAddress.IPv6Any))
-        {
-            return true;
-        }
-
-        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        {
-            var b = ip.GetAddressBytes();
-            // 169.254.0.0/16 (link-local/metadata) or 224.0.0.0/4 (multicast)
-            return (b[0] == 169 && b[1] == 254) || (b[0] >= 224 && b[0] <= 239);
-        }
-
-        return ip.IsIPv6LinkLocal || ip.IsIPv6Multicast;
-    }
+    private static bool IsDisallowedLiteralIp(System.Net.IPAddress ip) =>
+        UpstreamIpGuard.IsInternalOrDisallowed(ip);
 
     private static bool TryParseEnforcementMode(string? rawMode, out EnforcementMode mode)
     {
