@@ -1,9 +1,15 @@
-.PHONY: up up-infra down build logs test-unit test-e2e load-sim chaos-redis chaos-redis-recover clean
+.PHONY: env up up-e2e up-infra down build logs test-unit test-integration test-e2e load-sim chaos-redis chaos-redis-recover clean
 
-up: ## Sobe todo o ecossistema (Keycloak, Redis, MongoDB, Fornecedor e Gateway)
+env: ## Cria .env a partir de .env.example caso ainda nao exista
+	@test -f .env || (cp .env.example .env && echo "Created .env from .env.example — customize values before production.")
+
+up: env ## Sobe todo o ecossistema (Keycloak, Redis, MongoDB, Fornecedor e Gateway)
 	docker compose up --build -d
 
-up-infra: ## Sobe apenas infraestrutura e fornecedor para desenvolvimento local do Gateway
+up-e2e: env ## Sobe o ecossistema com portas de Redis/Mongo/Fornecedor expostas em 127.0.0.1 para E2E
+	docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
+
+up-infra: env ## Sobe apenas infraestrutura e fornecedor para desenvolvimento local do Gateway
 	docker compose up --build -d keycloak redis mongodb fornecedor
 
 down: ## Para e remove os containers e volumes temporarios
@@ -20,7 +26,10 @@ logs: ## Acompanha os logs do gateway e do fornecedor
 test-unit: ## Executa testes unitarios xUnit (dominio, hot path, resiliencia)
 	dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --verbosity normal
 
-test-e2e: ## Executa suite E2E completa (xUnit + NBomber)
+test-integration: ## Executa testes de integracao com Testcontainers (Redis + MongoDB)
+	dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj --verbosity normal
+
+test-e2e: ## Executa suite E2E completa (xUnit + NBomber; requer 'make up-e2e')
 	dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj --verbosity normal
 
 load-sim: ## Executa o simulador app-client em perfil de carga

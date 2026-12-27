@@ -66,13 +66,22 @@ flowchart LR
 
 ### 1. Run the Full Ecosystem Locally
 
+First, create a local `.env` file from `.env.example` (required by `docker-compose.yml` — never commit `.env`):
+
 **macOS / Linux:**
 ```bash
-# Start Keycloak, Redis, MongoDB, Fornecedor, and Gateway
+# 1. Create local .env with credentials
+cp .env.example .env
+
+# 2. Start Keycloak, Redis, MongoDB, Fornecedor, and Gateway
 make up
 
-# Run unit tests & full E2E suite (xUnit + NBomber)
+# 3. Run unit & integration tests (Testcontainers)
 make test-unit
+dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj
+
+# 4. Run full E2E suite (requires docker-compose.e2e.yml overlay exposing local ports)
+docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
 make test-e2e
 
 # Tear down
@@ -81,9 +90,21 @@ make down
 
 **Windows (PowerShell):**
 ```powershell
+# 1. Create local .env with credentials
+Copy-Item .env.example .env
+
+# 2. Start Keycloak, Redis, MongoDB, Fornecedor, and Gateway
 docker compose up --build -d
+
+# 3. Run unit & integration tests (Testcontainers)
 dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj
+dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj
+
+# 4. Run full E2E suite (requires docker-compose.e2e.yml overlay exposing local ports)
+docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
 dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj
+
+# Tear down
 docker compose down -v
 ```
 
@@ -92,12 +113,12 @@ docker compose down -v
 | Service | Verification Endpoint / Command | Expected Result |
 | :--- | :--- | :--- |
 | **Keycloak** | `GET http://localhost:8080/realms/gateway-realm/.well-known/openid-configuration` | `200 OK` with `jwks_uri` |
-| **Redis** | `docker exec gw-redis redis-cli ping` | `PONG` |
-| **MongoDB** | `docker exec gw-mongodb mongosh --quiet --eval "db.getSiblingDB('gateway_db').gateway_configs.findOne({_id:'active_config'}).configVersion"` | `1` |
-| **Fornecedor** | `GET http://localhost:3001/health` | `200 OK` (`maxTps: 25`) |
+| **Redis** | `docker exec -e REDISCLI_AUTH="<REDIS_PASSWORD>" gw-redis redis-cli ping` | `PONG` |
+| **MongoDB** | `docker exec gw-mongodb mongosh --quiet -u "<MONGO_ROOT_USER>" -p "<MONGO_ROOT_PASSWORD>" --authenticationDatabase admin --eval "db.getSiblingDB('gateway_db').gateway_configs.findOne({_id:'active_config'}).configVersion"` | `1` |
+| **Fornecedor** | `GET http://localhost:3001/health` *(only when started with `docker-compose.e2e.yml`)* | `200 OK` (`maxTps: 25`) |
 | **Gateway (Live)** | `GET http://localhost:5000/health/live` | `200 OK` |
 | **Gateway (Ready)** | `GET http://localhost:5000/health/ready` | `200 OK` (after MongoDB + JWKS load) |
-| **Metrics** | `GET http://localhost:5000/metrics` | Prometheus metrics (`gw_*`) |
+| **Metrics** | `GET http://localhost:9090/metrics` *(isolated on `MANAGEMENT_PORT`)* | Prometheus metrics (`gw_*`) |
 
 ---
 
@@ -105,8 +126,10 @@ docker compose down -v
 
 | Variable | Default | Unit | Operational Impact |
 | :--- | :--- | :--- | :--- |
+| `GATEWAY_PORT` | `8080` | Port | Public HTTP listener for proxy, `/health/*`, and `/_internal/*` |
+| `MANAGEMENT_PORT` | `9090` | Port | Isolated internal listener for Prometheus `/metrics` |
 | `UPSTREAM_BASE_URL` | `http://fornecedor:3001` | URL | Target base URL for raw stream proxying |
-| `REDIS_CONNECTION` | `redis:6379,abortConnect=false,syncTimeout=25,asyncTimeout=25` | ConnStr | Short timeout (15–30 ms) prevents thread blocking on Redis degradation |
+| `REDIS_CONNECTION` | `redis:6379,abortConnect=false,syncTimeout=25,asyncTimeout=25` | ConnStr | Short timeout (15–30 ms) prevents thread blocking on Redis degradation (set `password=` when Redis auth is enabled) |
 | `MONGODB_CONNECTION` | `mongodb://mongodb:27017` | ConnStr | Source of truth for dynamic lane configuration |
 | `MONGODB_DATABASE` | `gateway_db` | Name | Configuration and history database |
 | `MONGODB_CONFIG_COLLECTION` | `gateway_configs` | Name | Collection holding the `active_config` document |
@@ -114,9 +137,11 @@ docker compose down -v
 | `KEYCLOAK_VALID_ISSUERS` | `KEYCLOAK_ISSUER` | CSV URLs | Optional comma-separated list of accepted JWT `iss` values |
 | `KEYCLOAK_JWKS_URL` | `http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/certs` | URL | JWKS public keys endpoint |
 | `KEYCLOAK_AUDIENCE` | `upstream-tps-gateway` | String | Required `aud` claim on inbound JWTs |
-| `GATEWAY_INSTANCE_ID` | `gw-replica-1` | String | Instance identifier for `gw:instances:{id}` heartbeat |
 | `GATEWAY_REPLICA_COUNT` | `1` | Integer | Static replica count fallback when Redis is unavailable |
 | `SAFETY_MARGIN_TPS` | `0` | TPS | Safety margin subtracted from `globalMaxTps` in Redis (`>0` in prod for network jitter) |
+| `PRIORITY_HEADROOM_TPS` | `0` | TPS | Slots reserved when higher-priority lanes signal active demand |
+| `MAX_QUEUE_WAIT_MS` | `0` | ms | Optional bounded priority wait queue budget (`0` = immediate `429`) |
+| `MAX_QUEUE_SIZE` | `64` | Count | Maximum concurrent waiters in the priority queue |
 
 ---
 
