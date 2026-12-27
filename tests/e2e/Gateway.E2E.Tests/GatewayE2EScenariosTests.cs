@@ -156,9 +156,13 @@ public sealed class GatewayE2EScenariosTests
                 : Response.Fail();
         })
         .WithoutWarmUp()
-        .WithLoadSimulations(Simulation.Inject(rate: 30, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(3)));
+        .WithLoadSimulations(Simulation.Inject(rate: 30, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(15)));
 
-        var stats = NBomberRunner.RegisterScenarios(scenario).Run();
+        // ReportingInterval default/minimo no NBomber e 5s: cenarios < 5s geram tabela final, mas charts vazios
+        var stats = NBomberRunner
+            .RegisterScenarios(scenario)
+            .WithReportingInterval(TimeSpan.FromSeconds(5))
+            .Run();
         Assert.True(stats.ScenarioStats[0].Ok.Request.Count > 0, "Expected NBomber requests to succeed (200 or 429).");
         var p99Ms = stats.ScenarioStats[0].Ok.Latency.Percent99;
         Assert.True(p99Ms < 500, $"Expected p99 < 500ms, got {p99Ms}ms");
