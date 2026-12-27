@@ -40,10 +40,11 @@ Single versioned document with `_id: "active_config"`.
 ```
 
 ### Invalid Examples (Rejected by `SnapshotValidator`)
-1. **Sum exceeds global ceiling:** `sum(lanes[].baseTps) = 27 > globalMaxTps (25)`.
+1. **Sum exceeds effective ceiling:** `sum(lanes[].baseTps) = 27 > globalMaxTps - safetyMarginTps (25)` (checked per upstream when `upstreams[]` is configured).
 2. **Missing `default` lane:** No lane with `id: "default"`.
 3. **`default` lane priority higher than categorized lane:** `default.priority = 1` while `payments.priority = 2`.
 4. **Duplicate/ambiguous routes after normalization:** `"/api/v1/orders/"` and `"/API/V1/ORDERS"` with the same `method`.
+5. **Disallowed upstream address (when SSRF protection enabled):** literal loopback, link-local/IMDS (`169.254.0.0/16`), RFC 1918, CGNAT, ULA, or IPv4-mapped IPv6 (`::ffff:127.0.0.1`).
 
 On any rejection, the gateway keeps the last valid snapshot active and exposes `lastRejectedVersion` and `lastValidationError` via `GET /_internal/status` and `gw:status:global`.
 
@@ -79,7 +80,7 @@ All metrics use stack-allocated `TagList` (zero-alloc) and are exported at `/met
 | `gw.upstream.cb.state` | ObservableGauge | `upstream` | Per-upstream `5xx` circuit breaker state (`0=Closed`, `1=Open`, `2=HalfOpen`) |
 | `gw.auth.failures.total` | Counter | `reason` | Authentication (`401`) or lane authorization (`403`) failures |
 | `gw.snapshot.reload.failures` | Counter | `reason` | MongoDB poll or snapshot validation failures |
-| `gw.aimd.effective_max_tps` | ObservableGauge | — | Current effective global ceiling after AIMD adjustment |
+| `gw.aimd.effective_max_tps` | ObservableGauge | `upstream` | Current effective global ceiling after AIMD adjustment per upstream |
 | `gw.upstream.ratelimit.remaining` | Histogram | `lane` | Observed `X-RateLimit-Remaining` header from upstream |
 | `gw.request.duration.ms` | Histogram | `lane`, `status`, `decision_source` | End-to-end gateway request latency (ms, explicit sub-5ms buckets) |
 | `gw.upstream.duration.ms` | Histogram | `lane`, `status` | Upstream call duration (ms, explicit sub-5ms buckets) |
@@ -102,7 +103,7 @@ All metrics use stack-allocated `TagList` (zero-alloc) and are exported at `/met
 
 ## 4. Control-Plane API (`/_internal/config`)
 
-Protected by `CONFIG_ADMIN_CLIENT_IDS` (defaults to `svc-readonly-ops`):
+Protected by `CONFIG_ADMIN_CLIENT_IDS` (**fail-closed** when empty; `.env.example` and `docker-compose.yml` use `svc-config-admin`):
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |

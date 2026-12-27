@@ -12,7 +12,7 @@ Minimalist **NestJS (TypeScript)** simulator representing the external upstream 
 
 ```bash
 cd src/fornecedor
-npm install
+npm ci --ignore-scripts
 npm run build
 npm start
 ```

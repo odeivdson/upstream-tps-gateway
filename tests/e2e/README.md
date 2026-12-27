@@ -13,6 +13,13 @@ Automated **C# (.NET 10)** test suite using **xUnit** and **NBomber** for determ
 
 ## Execution
 
+Start the ecosystem with `.env` and the E2E localhost port overlay first (exposes Redis `6379`, MongoDB `27017`, and Fornecedor `3001` on `127.0.0.1`):
+
 ```bash
-dotnet test Gateway.E2E.Tests/Gateway.E2E.Tests.csproj --verbosity normal
+# From repository root
+cp .env.example .env
+docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
+dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj --verbosity normal
 ```
+
+`GatewayE2EFixture` automatically loads `.env` from the repository root, connects with MongoDB/Redis authentication, routes `/_internal/*` and `/metrics` to `MANAGEMENT_PORT` (`http://localhost:9090`), and runs NBomber sustained load for `15s` (with `5s` reporting intervals, real payload byte sizes, and HTTP status breakdowns).

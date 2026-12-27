@@ -1,26 +1,30 @@
 # upstream-tps-gateway
 
-![Status](https://img.shields.io/badge/Status-Ready-brightgreen)
+![Status](https://img.shields.io/badge/Status-Production--Hardened-brightgreen)
 [![CI](https://github.com/odeivdson/upstream-tps-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/odeivdson/upstream-tps-gateway/actions/workflows/ci.yml)
 ![.NET](https://img.shields.io/badge/.NET-10.0-512BD4)
-![TypeScript](https://img.shields.io/badge/TypeScript-NestJS-E0234E)
-![Redis](https://img.shields.io/badge/Redis-Lua%20Atomic-DC382D)
-![MongoDB](https://img.shields.io/badge/MongoDB-Dynamic%20Config-47A248)
-![Keycloak](https://img.shields.io/badge/Auth-Keycloak%20JWKS-4D4D4D)
+![Coverage](https://img.shields.io/badge/Coverage-%E2%89%A590%25-brightgreen)
+![TypeScript](https://img.shields.io/badge/TypeScript-NestJS%2010-E0234E)
+![Redis](https://img.shields.io/badge/Redis-7%20Lua%20Cluster--Safe-DC382D)
+![MongoDB](https://img.shields.io/badge/MongoDB-7%20Dynamic%20Config-47A248)
+![Keycloak](https://img.shields.io/badge/Auth-Keycloak%2025%20JWKS-4D4D4D)
 
-A high-performance **TPS Control & Dynamic Prioritization Gateway** enforcing a strict **25 TPS global upstream ceiling** across prioritized service lanes — featuring **up to 100% idle capacity borrowing**, **FIFO tie-breaking**, **automatic reclamation**, **lock-free circuit breaking**, and **zero-allocation hot-path routing** built with **.NET 10 (Hexagonal Architecture + YARP `IHttpForwarder`)**, **Redis Lua**, **MongoDB**, **Keycloak JWKS**, and **NestJS** simulators.
+A production-hardened **TPS Control, Dynamic Prioritization & Multi-Upstream Gateway** built with **.NET 10 (Hexagonal Architecture + YARP `IHttpForwarder`)**, **Redis 7 Lua**, **MongoDB 7**, **Keycloak 25 JWKS**, **OpenTelemetry (Prometheus + W3C/OTLP)**, and **NestJS 10** simulators.
+
+Enforces strict upstream TPS ceilings (e.g., **25 TPS**) across prioritized service lanes with **up to 100% idle capacity borrowing**, **FIFO tie-breaking**, **active-priority headroom reservation**, **per-client fair-share sub-quotas**, **bounded priority wait queues**, **lock-free circuit breaking**, **cluster-wide AIMD**, and **fail-closed RBAC control-plane APIs**.
 
 ---
 
-## Problem & Solution
+## Problem & Key Capabilities
 
-When an external upstream provider enforces a strict global ceiling (e.g., **25 TPS**) and rejects bursts with `HTTP 429 Too Many Requests`, uncoordinated callers starve critical traffic or waste idle capacity.
+When external upstream providers enforce strict global ceilings (e.g., **25 TPS**) and reject bursts with `HTTP 429 Too Many Requests`, uncoordinated callers starve critical traffic or waste idle capacity.
 
-This project solves the problem by:
-- Slicing the global 25 TPS budget across **4+ dynamically configured lanes** plus a mandatory `default` lane in **MongoDB**, converged atomically via `Interlocked.Exchange` without restarting.
-- Executing an **atomic Redis Lua sliding window** (`EVALSHA`) that grants guaranteed `baseTps`, lends up to **100% of idle capacity** by priority + FIFO arrival order, and automatically reclaims capacity within `1,000 ms`.
-- Failing over seamlessly via a **Lock-Free Circuit Breaker** to a **zero-allocation `FastCircularWindowLimiter`** (with instance-level cap and fractional windows to prevent starvation) during Redis outages, plus **AIMD** adaptive backoff on unexpected upstream `429`s.
-- Validating inbound **Keycloak `client_credentials` JWTs** locally against an in-memory **JWKS cache** (single-flight refresh) and streaming raw payloads through **YARP `IHttpForwarder`** without deserialization.
+- **Atomic Redis Lua Sliding Window (Cluster-Safe):** Executes `EVALSHA` with Redis Cluster `{upstreamId}` hash tags (`gw:{upstreamId}:*`), granting guaranteed `baseTps`, lending up to **100% idle capacity** by priority + FIFO, reserving `headroomTps` when higher-priority lanes signal demand, and enforcing optional per-client fair-share (`maxTpsPerClient`).
+- **Multi-Upstream & Priority Isolation:** Supports multiple named `upstreams[]` with independent TPS ceilings, outbound auth (`noop` / `apikey` / `oauth2` / `mtls`), `5xx` circuit breakers (`UpstreamCircuitBreakerRegistry`), and priority-separated socket bulkheads (`PriorityBulkheadInvoker`).
+- **Zero-Downtime Dynamic Config:** Polls MongoDB (`active_config`) and subscribes to Redis Pub/Sub (`gw:config:invalidate`) for instant reloads via `Interlocked.Exchange`. Protected by an RBAC **Control-Plane API** (`/_internal/config`) with dry-run validation, optimistic concurrency (CAS), audit history (`gateway_config_history`), and 1-click rollback.
+- **Lock-Free Resilience:** Short Redis timeouts (`15–30 ms`), fenced `HalfOpen` probe tokens (`LockFreeCircuitBreaker`), zero-alloc `FastCircularWindowLimiter` fallback with composite slot rollback, bounded `PriorityWaitQueue`, and cluster-coordinated `RedisClusterAimdController`.
+- **Strict Security Boundaries:** Local async Keycloak JWT validation (`InboundJwtAuthValidator` with single-flight JWKS refresh, bounded unknown-`kid` cooldown, `RS256` pinning, and `SHA-256` token cache), SSRF protection (`UpstreamIpGuard` unwrapping IPv4-mapped IPv6 + blocking RFC 1918/CGNAT/IMDS/ULA), header sanitization, isolated `EnforcementMode.Shadow`, and dedicated management port (`MANAGEMENT_PORT=9090`).
+- **SRE Observability:** Zero-alloc `System.Diagnostics.Metrics` with explicit sub-5ms histogram buckets, W3C/OTLP tracing, Prometheus scrape/alert rules, Grafana dashboard, and chiseled non-root runtime image with built-in `--healthcheck`.
 
 ---
 
@@ -28,13 +32,14 @@ This project solves the problem by:
 
 ```mermaid
 flowchart LR
-    Client["app-client (NestJS)"] -->|"1. POST /token (client_credentials)"| KC["Keycloak (JWKS)"]
-    Client -->|"2. HTTP + Bearer JWT"| GW["Gateway (.NET 10 + YARP IHttpForwarder)"]
+    Client["app-client (NestJS)"] -->|"1. POST /token (client_credentials)"| KC["Keycloak 25 (JWKS)"]
+    Client -->|"2. HTTP + Bearer JWT (:8080)"| GW["Gateway (.NET 10 + YARP IHttpForwarder)"]
     GW -.->|"JWKS Cache (single-flight)"| KC
-    GW -->|"3. EVALSHA (25 TPS Sliding Window)"| RD["Redis"]
-    GW -.->|"4. Poll 1.5s (Single Snapshot)"| MG["MongoDB"]
-    GW -.->|"5. Heartbeat + Online Status (350ms)"| RD
-    GW -->|"6. Raw Stream Proxy (<= 25 TPS)"| UP["fornecedor (NestJS - Strict 25 TPS Cap)"]
+    GW -->|"3. EVALSHA (gw:{upstreamId}:*)"| RD["Redis 7 (Auth + Lua + Pub/Sub)"]
+    GW -.->|"4. Snapshot Poll + Pub/Sub"| MG["MongoDB 7 (Auth + History)"]
+    GW -.->|"5. Heartbeat + Status + AIMD"| RD
+    GW -->|"6. Raw Stream Proxy (<= 25 TPS)"| UP["fornecedor (NestJS - Strict 25 TPS)"]
+    Ops["SRE / PM / Prometheus"] -->|"/_internal/* & /metrics (:9090)"| GW
 ```
 
 ---
@@ -42,69 +47,68 @@ flowchart LR
 ## Repository Structure
 
 ```text
-├── .github/workflows/     # CI pipeline (.NET 10 build/test + NestJS builds)
+├── .ai/context.yaml           # Machine-readable repository context & gates
+├── .editorconfig              # Shared formatting & UTF-8 rules
+├── .env.example               # Complete environment variable reference
+├── .github/workflows/ci.yml   # SHA-pinned CI (build, unit, Testcontainers, >=90% coverage, vuln scan)
+├── AGENTS.md                  # Architecture invariants & verified commands
+├── deploy/
+│   ├── grafana/               # Ready-to-import Grafana overview dashboard
+│   └── prometheus/            # Scrape config & alert rules
 ├── docs/
-│   ├── architecture.md    # Hexagonal architecture, hot path, and resilience flow
-│   ├── contracts-and-schemas.md
-│   ├── runbook.md         # Live PM updates, incident simulation, and diagnostics
-│   └── adr/               # Architecture Decision Records (ADR-001 to ADR-004)
+│   ├── architecture.md        # Hexagonal layers, hot path, and resilience design
+│   ├── contracts-and-schemas.md # MongoDB schemas, Redis hash-tag keys, metrics & control-plane API
+│   ├── runbook.md             # Authenticated ops, incident simulation, and HTTP diagnostics
+│   └── adr/                   # Architecture Decision Records (ADR-001 to ADR-004)
+├── scripts/check-coverage.py  # Combined Cobertura line-coverage gate (>= 90%)
 ├── seed/
-│   ├── mongo-init.js      # Versioned active_config seed + config history
-│   └── keycloak-realm.json# Realm, client_credentials clients & Audience mapper
+│   ├── keycloak-realm.json    # Realm template (${env.*} rendered at startup)
+│   └── mongo-init.js          # Versioned active_config seed + app user setup
 ├── src/
-│   ├── gateway/           # .NET 10 Solution (Gateway.slnx), Hexagonal layers & xUnit tests
-│   ├── fornecedor/        # NestJS external provider simulator (strict 25 TPS sliding window)
-│   └── app-client/        # NestJS concurrent client simulator with Keycloak & 429 retry
-├── tests/e2e/             # Automated xUnit + NBomber E2E suite (7 scenarios)
-├── docker-compose.yml     # Full local ecosystem (Keycloak, Redis, MongoDB, Fornecedor, Gateway)
-└── Makefile               # Developer shortcuts (up, down, build, test-unit, test-e2e, chaos-redis)
+│   ├── gateway/               # .NET 10 solution (Gateway.slnx), Hexagonal layers, Unit & Integration tests
+│   ├── fornecedor/            # NestJS 10 upstream provider simulator (strict 25 TPS window)
+│   └── app-client/            # NestJS 10 concurrent client load simulator
+├── tests/e2e/                 # xUnit + NBomber E2E suite (7 scenarios)
+├── docker-compose.yml         # Hardened local stack (auth, internal network, port 9090)
+├── docker-compose.e2e.yml     # Localhost port overlay for E2E tests
+└── Makefile                   # Shortcuts (env, up, up-e2e, down, build, test-*, chaos-*)
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Run the Full Ecosystem Locally
+Create a local `.env` from `.env.example` first (never commit `.env`). See [.env.example](.env.example) for the complete list of configuration and security variables.
 
-First, create a local `.env` file from `.env.example` (required by `docker-compose.yml` — never commit `.env`):
+### macOS / Linux (`Makefile`)
 
-**macOS / Linux:**
 ```bash
-# 1. Create local .env with credentials
 cp .env.example .env
+make up                # Start hardened stack (Gateway :8080, Management :9090)
+make test-unit         # Run unit tests (112 tests)
+make test-integration  # Run Testcontainers suite (Redis + MongoDB)
 
-# 2. Start Keycloak, Redis, MongoDB, Fornecedor, and Gateway
-make up
-
-# 3. Run unit & integration tests (Testcontainers)
-make test-unit
-dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj
-
-# 4. Run full E2E suite (requires docker-compose.e2e.yml overlay exposing local ports)
-docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
+# Run full E2E suite (exposes 127.0.0.1 ports for Redis/Mongo/Fornecedor)
+make up-e2e
 make test-e2e
 
-# Tear down
-make down
+make down              # Tear down containers & volumes
 ```
 
-**Windows (PowerShell):**
-```powershell
-# 1. Create local .env with credentials
-Copy-Item .env.example .env
+### Windows (PowerShell)
 
-# 2. Start Keycloak, Redis, MongoDB, Fornecedor, and Gateway
+```powershell
+Copy-Item .env.example .env
 docker compose up --build -d
 
-# 3. Run unit & integration tests (Testcontainers)
-dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj
-dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj
+dotnet build src/gateway/Gateway.slnx --configuration Release
+dotnet test src/gateway/Gateway.UnitTests/Gateway.UnitTests.csproj --configuration Release --no-build
+dotnet test src/gateway/Gateway.IntegrationTests/Gateway.IntegrationTests.csproj --configuration Release --no-build
 
-# 4. Run full E2E suite (requires docker-compose.e2e.yml overlay exposing local ports)
+# Full E2E suite (xUnit + NBomber with 15s charts & throughput reporting)
 docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
 dotnet test tests/e2e/Gateway.E2E.Tests/Gateway.E2E.Tests.csproj
 
-# Tear down
 docker compose down -v
 ```
 
@@ -115,50 +119,43 @@ docker compose down -v
 | **Keycloak** | `GET http://localhost:8080/realms/gateway-realm/.well-known/openid-configuration` | `200 OK` with `jwks_uri` |
 | **Redis** | `docker exec -e REDISCLI_AUTH="<REDIS_PASSWORD>" gw-redis redis-cli ping` | `PONG` |
 | **MongoDB** | `docker exec gw-mongodb mongosh --quiet -u "<MONGO_ROOT_USER>" -p "<MONGO_ROOT_PASSWORD>" --authenticationDatabase admin --eval "db.getSiblingDB('gateway_db').gateway_configs.findOne({_id:'active_config'}).configVersion"` | `1` |
-| **Fornecedor** | `GET http://localhost:3001/health` *(only when started with `docker-compose.e2e.yml`)* | `200 OK` (`maxTps: 25`) |
+| **Fornecedor** | `GET http://localhost:3001/health` *(with `docker-compose.e2e.yml`)* | `200 OK` (`maxTps: 25`) |
 | **Gateway (Live)** | `GET http://localhost:5000/health/live` | `200 OK` |
 | **Gateway (Ready)** | `GET http://localhost:5000/health/ready` | `200 OK` (after MongoDB + JWKS load) |
 | **Metrics** | `GET http://localhost:9090/metrics` *(isolated on `MANAGEMENT_PORT`)* | Prometheus metrics (`gw_*`) |
+| **Diagnostics** | `GET http://localhost:9090/_internal/status` *(requires `svc-readonly-ops` JWT)* | Active version, CB & AIMD state |
+
+> **Production Note:** Keep `UPSTREAM_REQUIRE_HTTPS=true`, `UPSTREAM_BLOCK_INTERNAL_IPS=true`, and `KEYCLOAK_REQUIRE_HTTPS=true` in production. `.env.example` and `docker-compose.e2e.yml` default them to `false` strictly so local Docker bridge communication with `http://fornecedor:3001` works out of the box.
 
 ---
 
-## Environment Variables (`Gateway.Api`)
+## Quality Gates & Verification
 
-| Variable | Default | Unit | Operational Impact |
-| :--- | :--- | :--- | :--- |
-| `GATEWAY_PORT` | `8080` | Port | Public HTTP listener for proxy, `/health/*`, and `/_internal/*` |
-| `MANAGEMENT_PORT` | `9090` | Port | Isolated internal listener for Prometheus `/metrics` |
-| `UPSTREAM_BASE_URL` | `http://fornecedor:3001` | URL | Target base URL for raw stream proxying |
-| `REDIS_CONNECTION` | `redis:6379,abortConnect=false,syncTimeout=25,asyncTimeout=25` | ConnStr | Short timeout (15–30 ms) prevents thread blocking on Redis degradation (set `password=` when Redis auth is enabled) |
-| `MONGODB_CONNECTION` | `mongodb://mongodb:27017` | ConnStr | Source of truth for dynamic lane configuration |
-| `MONGODB_DATABASE` | `gateway_db` | Name | Configuration and history database |
-| `MONGODB_CONFIG_COLLECTION` | `gateway_configs` | Name | Collection holding the `active_config` document |
-| `KEYCLOAK_ISSUER` | `http://keycloak:8080/realms/gateway-realm` | URL | Default expected `iss` claim |
-| `KEYCLOAK_VALID_ISSUERS` | `KEYCLOAK_ISSUER` | CSV URLs | Optional comma-separated list of accepted JWT `iss` values |
-| `KEYCLOAK_JWKS_URL` | `http://keycloak:8080/realms/gateway-realm/protocol/openid-connect/certs` | URL | JWKS public keys endpoint |
-| `KEYCLOAK_AUDIENCE` | `upstream-tps-gateway` | String | Required `aud` claim on inbound JWTs |
-| `GATEWAY_REPLICA_COUNT` | `1` | Integer | Static replica count fallback when Redis is unavailable |
-| `SAFETY_MARGIN_TPS` | `0` | TPS | Safety margin subtracted from `globalMaxTps` in Redis (`>0` in prod for network jitter) |
-| `PRIORITY_HEADROOM_TPS` | `0` | TPS | Slots reserved when higher-priority lanes signal active demand |
-| `MAX_QUEUE_WAIT_MS` | `0` | ms | Optional bounded priority wait queue budget (`0` = immediate `429`) |
-| `MAX_QUEUE_SIZE` | `64` | Count | Maximum concurrent waiters in the priority queue |
+| Gate | Command / Standard |
+| :--- | :--- |
+| **Combined Line Coverage** | `>= 90%` (`python3 scripts/check-coverage.py 90 "coverage/**/coverage.cobertura.xml"`) |
+| **Vulnerability Scan** | `0` vulnerable .NET packages (`dotnet list src/gateway/Gateway.slnx package --vulnerable --include-transitive`) |
+| **Test Suites** | Unit (`Gateway.UnitTests`), Integration (`Gateway.IntegrationTests` via Testcontainers), E2E (`Gateway.E2E.Tests` via xUnit + NBomber) |
+| **CI Hardening** | GitHub Actions pinned by commit SHA, `permissions: contents: read`, `persist-credentials: false`, `npm ci --ignore-scripts` |
 
 ---
 
-## Detailed Documentation
+## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — Hexagonal architecture, hot path, and resilience flow
-- [docs/contracts-and-schemas.md](docs/contracts-and-schemas.md) — MongoDB schemas, Redis online keys, and metrics catalog
-- [docs/runbook.md](docs/runbook.md) — PM live updates, `401`/`429`/`503` diagnostics, and chaos simulation
-- ADRs: [ADR-001](docs/adr/ADR-001-runtime-controllers-raw-proxy.md), [ADR-002](docs/adr/ADR-002-redis-lua-sliding-window-borrow.md), [ADR-003](docs/adr/ADR-003-lockfree-cb-and-circular-fallback.md), [ADR-004](docs/adr/ADR-004-keycloak-singleflight-jwks-cache.md)
+- [AGENTS.md](AGENTS.md) — Architectural invariants & verified commands (single source of truth)
+- [docs/architecture.md](docs/architecture.md) — Hexagonal architecture, hot path, multi-upstream, and resilience flow
+- [docs/contracts-and-schemas.md](docs/contracts-and-schemas.md) — MongoDB schemas, Redis Cluster hash-tag keys, metrics catalog, and `/_internal/config` API
+- [docs/runbook.md](docs/runbook.md) — Control-plane operations, chaos simulation, and HTTP status diagnostics
+- ADRs: [ADR-001](docs/adr/ADR-001-runtime-controllers-raw-proxy.md) · [ADR-002](docs/adr/ADR-002-redis-lua-sliding-window-borrow.md) · [ADR-003](docs/adr/ADR-003-lockfree-cb-and-circular-fallback.md) · [ADR-004](docs/adr/ADR-004-keycloak-singleflight-jwks-cache.md)
 
 ---
 
-## Roadmap
+## Implemented Roadmap
 
-- [x] Repository structure, Docker Compose ecosystem, Keycloak/MongoDB seeds, and `fornecedor` simulator
-- [x] Hexagonal domain core (`Gateway.Domain` + `Gateway.Application`) with zero-alloc `RouteMatcher` and `SnapshotValidator`
-- [x] Atomic Redis Lua sliding window, `LockFreeCircuitBreaker`, `FastCircularWindowLimiter`, and AIMD backoff
-- [x] `MongoConfigSyncWorker`, Keycloak JWKS `InboundJwtAuthValidator`, and YARP `IHttpForwarder` catch-all proxy
-- [x] Online Redis status publisher, zero-alloc OpenTelemetry `/metrics`, `/_internal/*` diagnostics, and `app-client` simulator
-- [x] Automated E2E suite (xUnit + NBomber) covering load, dynamic mutations, and chaos scenarios + CI
+- [x] Hexagonal `.NET 10` gateway (`Domain`, `Application`, `Infrastructure`, `Api`) with zero-alloc `RouteMatcher` & `SnapshotValidator`
+- [x] Cluster-safe Redis Lua sliding window (`gw:{upstreamId}:*`) with 100% borrow, FIFO tie-breaking, `headroomTps`, and per-client fair-share (`maxTpsPerClient`)
+- [x] Fenced `LockFreeCircuitBreaker`, `FastCircularWindowLimiter` (with slot rollback), `PriorityWaitQueue`, `PriorityBulkheadInvoker`, and `RedisClusterAimdController`
+- [x] Multi-upstream routing with pluggable outbound auth (`noop` / `apikey` / `oauth2` / `mtls`), `UpstreamCircuitBreakerRegistry`, and SSRF guard (`UpstreamIpGuard`)
+- [x] RBAC Control-Plane API (`/_internal/config`) with dry-run validation, CAS updates, audit history, 1-click rollback, and Redis Pub/Sub invalidation
+- [x] Hardened Docker Compose (`--auth`, `--requirepass`, `internal: true`, chiseled non-root runtime), isolated `MANAGEMENT_PORT=9090`, OTel tracing/metrics, and Prometheus/Grafana assets
+- [x] Unit + Testcontainers Integration (`>= 90%` combined coverage gate) + NBomber E2E suite (with 15s time-series charts & payload throughput) + SHA-pinned CI
