@@ -180,7 +180,13 @@ public sealed class GatewayE2EScenariosTests
         Assert.Equal("lane_disabled", disabledResp.Headers.GetValues("X-Gateway-Decision").First());
 
         await _fx.ResetFornecedorMetricsAndWaitWindowAsync();
-        var shadowBurst = await Task.WhenAll(Enumerable.Range(0, 30)
+        // Saturate global window with Enforce lane (orders) first, because Shadow mode is
+        // intentionally isolated and never writes into gw:win:global.
+        var enforceFill = await Task.WhenAll(Enumerable.Range(0, 25)
+            .Select(_ => _fx.SendGatewayRequestAsync(HttpMethod.Get, "/api/v1/orders", ordersToken)));
+        DisposeAll(enforceFill);
+
+        var shadowBurst = await Task.WhenAll(Enumerable.Range(0, 5)
             .Select(_ => _fx.SendGatewayRequestAsync(HttpMethod.Get, "/api/v1/customers", custToken)));
         try
         {

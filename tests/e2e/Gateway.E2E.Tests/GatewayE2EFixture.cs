@@ -9,15 +9,97 @@ namespace Gateway.E2E.Tests;
 
 public sealed class GatewayE2EFixture : IAsyncLifetime
 {
-    public string GatewayBaseUrl { get; } = Environment.GetEnvironmentVariable("E2E_GATEWAY_URL") ?? "http://localhost:5000";
-    public string FornecedorBaseUrl { get; } = Environment.GetEnvironmentVariable("E2E_FORNECEDOR_URL") ?? "http://localhost:3001";
-    public string KeycloakTokenUrl { get; } = Environment.GetEnvironmentVariable("E2E_KEYCLOAK_TOKEN_URL") ?? "http://localhost:8080/realms/gateway-realm/protocol/openid-connect/token";
-    public string MongoConnectionString { get; } = Environment.GetEnvironmentVariable("E2E_MONGODB_URL") ?? "mongodb://localhost:27017";
-    public string RedisConnectionString { get; } = Environment.GetEnvironmentVariable("E2E_REDIS_URL") ?? "localhost:6379,abortConnect=false";
+    public string GatewayBaseUrl { get; }
+    public string ManagementBaseUrl { get; }
+    public string FornecedorBaseUrl { get; }
+    public string KeycloakTokenUrl { get; }
+    public string MongoConnectionString { get; }
+    public string RedisConnectionString { get; }
 
     public HttpClient Http { get; } = new() { Timeout = TimeSpan.FromSeconds(10) };
     public IMongoClient MongoClient { get; private set; } = null!;
     public IConnectionMultiplexer Redis { get; private set; } = null!;
+
+    public GatewayE2EFixture()
+    {
+        LoadDotEnvIfPresent();
+
+        GatewayBaseUrl = Environment.GetEnvironmentVariable("E2E_GATEWAY_URL") ?? "http://localhost:5000";
+        ManagementBaseUrl = Environment.GetEnvironmentVariable("E2E_MANAGEMENT_URL") ?? "http://localhost:9090";
+        FornecedorBaseUrl = Environment.GetEnvironmentVariable("E2E_FORNECEDOR_URL") ?? "http://localhost:3001";
+        KeycloakTokenUrl = Environment.GetEnvironmentVariable("E2E_KEYCLOAK_TOKEN_URL") ?? "http://localhost:8080/realms/gateway-realm/protocol/openid-connect/token";
+        MongoConnectionString = ResolveMongoConnectionString();
+        RedisConnectionString = ResolveRedisConnectionString();
+    }
+
+    private static string ResolveMongoConnectionString()
+    {
+        var explicitUrl = Environment.GetEnvironmentVariable("E2E_MONGODB_URL");
+        if (!string.IsNullOrWhiteSpace(explicitUrl))
+            return explicitUrl;
+
+        var appPass = Environment.GetEnvironmentVariable("MONGO_APP_PASSWORD");
+        if (!string.IsNullOrWhiteSpace(appPass))
+        {
+            var appUser = Environment.GetEnvironmentVariable("MONGO_APP_USER") ?? "gateway_app";
+            return $"mongodb://{Uri.EscapeDataString(appUser)}:{Uri.EscapeDataString(appPass)}@localhost:27017/gateway_db?authSource=gateway_db";
+        }
+
+        var rootUser = Environment.GetEnvironmentVariable("MONGO_ROOT_USER");
+        var rootPass = Environment.GetEnvironmentVariable("MONGO_ROOT_PASSWORD");
+        if (!string.IsNullOrWhiteSpace(rootUser) && !string.IsNullOrWhiteSpace(rootPass))
+        {
+            return $"mongodb://{Uri.EscapeDataString(rootUser)}:{Uri.EscapeDataString(rootPass)}@localhost:27017/gateway_db?authSource=admin";
+        }
+
+        return "mongodb://localhost:27017";
+    }
+
+    private static string ResolveRedisConnectionString()
+    {
+        var explicitUrl = Environment.GetEnvironmentVariable("E2E_REDIS_URL");
+        if (!string.IsNullOrWhiteSpace(explicitUrl))
+            return explicitUrl;
+
+        var redisPass = Environment.GetEnvironmentVariable("REDIS_PASSWORD");
+        return string.IsNullOrWhiteSpace(redisPass)
+            ? "localhost:6379,abortConnect=false"
+            : $"localhost:6379,password={redisPass},abortConnect=false";
+    }
+
+    private static void LoadDotEnvIfPresent()
+    {
+        foreach (var startDir in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            var dir = new DirectoryInfo(startDir);
+            while (dir is not null)
+            {
+                var candidate = Path.Combine(dir.FullName, ".env");
+                if (File.Exists(candidate))
+                {
+                    foreach (var rawLine in File.ReadAllLines(candidate))
+                    {
+                        var line = rawLine.Trim();
+                        if (line.Length == 0 || line.StartsWith('#'))
+                            continue;
+
+                        var eq = line.IndexOf('=');
+                        if (eq <= 0)
+                            continue;
+
+                        var key = line[..eq].Trim();
+                        var value = line[(eq + 1)..].Trim().Trim('"');
+                        if (!string.IsNullOrEmpty(key) && Environment.GetEnvironmentVariable(key) is null)
+                        {
+                            Environment.SetEnvironmentVariable(key, value);
+                        }
+                    }
+                    return;
+                }
+                dir = dir.Parent;
+            }
+        }
+    }
 
     public async Task InitializeAsync()
     {
@@ -50,8 +132,9 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
             throw new TimeoutException($"Gateway did not become ready at {GatewayBaseUrl}/health/ready within 60s.");
         }
 
-        await ResetDefaultMongoConfigAsync();
-        await WaitForConfigVersionAsync(1);
+        var initVersion = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        await ResetDefaultMongoConfigAsync(initVersion);
+        await WaitForConfigVersionAsync(initVersion);
     }
 
     public async Task DisposeAsync()
@@ -105,7 +188,10 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
         string? bearerToken,
         Dictionary<string, string>? extraHeaders = null)
     {
-        using var req = new HttpRequestMessage(method, $"{GatewayBaseUrl}{path}");
+        var baseUrl = path.StartsWith("/_internal", StringComparison.OrdinalIgnoreCase)
+            ? ManagementBaseUrl
+            : GatewayBaseUrl;
+        using var req = new HttpRequestMessage(method, $"{baseUrl}{path}");
         if (!string.IsNullOrEmpty(bearerToken))
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);

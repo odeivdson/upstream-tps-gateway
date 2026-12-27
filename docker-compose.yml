@@ -2,12 +2,32 @@ services:
   keycloak:
     image: quay.io/keycloak/keycloak:25.0
     container_name: gw-keycloak
-    command: start-dev --import-realm --health-enabled=true
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -euo pipefail
+        shopt -u patsub_replacement 2>/dev/null || true
+        tpl="/opt/keycloak/data/import-template/gateway-realm.json"
+        out="/opt/keycloak/data/import/gateway-realm.json"
+        mkdir -p /opt/keycloak/data/import
+        content="$(< "$$tpl")"
+        for pair in \
+          'PAYMENTS_CLIENT_SECRET' \
+          'ORDERS_CLIENT_SECRET' \
+          'CUSTOMERS_CLIENT_SECRET' \
+          'OPS_CLIENT_SECRET' \
+          'CONFIG_ADMIN_CLIENT_SECRET'; do
+          pat="\$${env.$${pair}}"
+          val="$${!pair}"
+          content="$${content//"$$pat"/$$val}"
+        done
+        printf '%s' "$$content" > "$$out"
+        exec /opt/keycloak/bin/kc.sh start-dev --import-realm --health-enabled=true
     environment:
       KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?Set KEYCLOAK_ADMIN in .env}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}
       KC_HTTP_PORT: 8080
-      JAVA_OPTS_APPEND: -Dkeycloak.migration.replace-placeholders=true
       PAYMENTS_CLIENT_SECRET: ${PAYMENTS_CLIENT_SECRET:?Set PAYMENTS_CLIENT_SECRET in .env}
       ORDERS_CLIENT_SECRET: ${ORDERS_CLIENT_SECRET:?Set ORDERS_CLIENT_SECRET in .env}
       CUSTOMERS_CLIENT_SECRET: ${CUSTOMERS_CLIENT_SECRET:?Set CUSTOMERS_CLIENT_SECRET in .env}
@@ -16,7 +36,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./seed/keycloak-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
+      - ./seed/keycloak-realm.json:/opt/keycloak/data/import-template/gateway-realm.json:ro
     healthcheck:
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000; echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3; grep -q '200 OK' <&3"]
       interval: 10s
