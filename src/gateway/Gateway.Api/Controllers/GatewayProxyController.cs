@@ -348,6 +348,8 @@ public sealed class GatewayProxyController : ControllerBase
                     : GatewayHttpTransformer.BoxedFalse;
 
             var invoker = _bulkheadInvoker?.GetInvoker(lane, upstream) ?? _upstreamInvoker;
+            // Invariant: YARP IHttpForwarder reads HttpContext.RequestAborted for cancellation rather than accepting a CT parameter.
+            // Temporarily swap it to enforce a hard wall-clock timeout and always restore originalAborted in finally.
             var originalAborted = HttpContext.RequestAborted;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(originalAborted);
             timeoutCts.CancelAfter(_totalTimeout);

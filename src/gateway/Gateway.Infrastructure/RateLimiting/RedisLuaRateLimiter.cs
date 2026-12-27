@@ -22,8 +22,8 @@ public sealed class RedisLuaRateLimiter
 
     private const int MaxClientKeyCacheEntries = 2048;
 
-    private static readonly RedisKey DefaultGlobalWindowKey = new("gw:win:global");
-    private static readonly RedisKey DefaultDemandPrioritiesKey = new("gw:demand:priorities");
+    private static readonly RedisKey DefaultGlobalWindowKey = new("gw:{default}:win:global");
+    private static readonly RedisKey DefaultDemandPrioritiesKey = new("gw:{default}:demand:priorities");
     private static readonly RedisValue OneValue = new("1");
     private static readonly RedisValue ZeroValue = new("0");
 
@@ -33,7 +33,7 @@ public sealed class RedisLuaRateLimiter
     private readonly IGatewayTelemetry? _telemetry;
     private readonly string _instancePrefix;
 
-    private readonly ConcurrentDictionary<string, RedisKey> _laneKeyCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(string UpstreamId, string LaneId), RedisKey> _laneKeyCache = new();
     private readonly ConcurrentDictionary<ClientKeyId, RedisKey> _clientKeyCache = new();
     private readonly ConcurrentDictionary<string, UpstreamKeys> _upstreamKeyCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentBag<EvalBuffer> _pool3 = new();
@@ -70,7 +70,7 @@ public sealed class RedisLuaRateLimiter
             : lane.UpstreamId.Trim().ToLowerInvariant();
         var normalizedLaneId = lane.Id.Trim().ToLowerInvariant();
         var upKeys = GetUpstreamKeys(upstreamId);
-        var laneKey = _laneKeyCache.GetOrAdd(normalizedLaneId, static id => new RedisKey($"gw:win:lane:{id}"));
+        var laneKey = _laneKeyCache.GetOrAdd((upstreamId, normalizedLaneId), static k => new RedisKey($"gw:{{{k.UpstreamId}}}:win:lane:{k.LaneId}"));
         var hasClientLimit = lane.MaxTpsPerClient is > 0 && !string.IsNullOrEmpty(clientId);
         var buffer = RentBuffer(hasClientLimit);
 
@@ -87,7 +87,7 @@ public sealed class RedisLuaRateLimiter
             if (hasClientLimit)
             {
                 var safeClientId = clientId!.Trim();
-                var cacheKey = new ClientKeyId(normalizedLaneId, safeClientId);
+                var cacheKey = new ClientKeyId(upstreamId, normalizedLaneId, safeClientId);
                 if (_clientKeyCache.Count >= MaxClientKeyCacheEntries && !_clientKeyCache.ContainsKey(cacheKey))
                 {
                     TrimClientKeyCache();
@@ -95,7 +95,7 @@ public sealed class RedisLuaRateLimiter
 
                 buffer.Keys[3] = _clientKeyCache.GetOrAdd(
                     cacheKey,
-                    static k => new RedisKey($"gw:win:lane:{k.LaneId}:client:{k.ClientId}"));
+                    static k => new RedisKey($"gw:{{{k.UpstreamId}}}:win:lane:{k.LaneId}:client:{k.ClientId}"));
             }
 
             buffer.Args[0] = effectiveGlobalMaxTps;
@@ -208,8 +208,8 @@ public sealed class RedisLuaRateLimiter
 
         return _upstreamKeyCache.GetOrAdd(normalizedUpstreamId, static id =>
             new UpstreamKeys(
-                new RedisKey($"gw:win:upstream:{id}:global"),
-                new RedisKey($"gw:demand:upstream:{id}:priorities")));
+                new RedisKey($"gw:{{{id}}}:win:global"),
+                new RedisKey($"gw:{{{id}}}:demand:priorities")));
     }
 
     private async Task<byte[]> LoadScriptAsync()
@@ -259,7 +259,7 @@ public sealed class RedisLuaRateLimiter
         return reader.ReadToEnd();
     }
 
-    private readonly record struct ClientKeyId(string LaneId, string ClientId);
+    private readonly record struct ClientKeyId(string UpstreamId, string LaneId, string ClientId);
     private readonly record struct UpstreamKeys(RedisKey GlobalWindowKey, RedisKey DemandPrioritiesKey);
 
     private sealed class EvalBuffer(int keyCount, int argCount)

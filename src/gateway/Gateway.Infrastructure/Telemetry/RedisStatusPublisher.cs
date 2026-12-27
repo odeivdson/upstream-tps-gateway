@@ -111,12 +111,13 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
                 Volatile.Write(ref _lastValidReplicaCount, activeReplicas);
             }
 
+            var snapshot = _snapshotProvider.GetCurrentSnapshot();
+
             if (_clusterAimd is not null)
             {
-                await _clusterAimd.SyncAllFromRedisAsync(cancellationToken);
+                await _clusterAimd.SyncAllFromRedisAsync(snapshot?.Upstreams.Select(u => u.Id), cancellationToken);
             }
 
-            var snapshot = _snapshotProvider.GetCurrentSnapshot();
             if (snapshot is null)
                 return;
 
@@ -140,8 +141,13 @@ public sealed class RedisStatusPublisher : BackgroundService, IReplicaDiscovery
             var laneCountTasks = new Task<long>[snapshot.Lanes.Count];
             for (var i = 0; i < snapshot.Lanes.Count; i++)
             {
+                var lane = snapshot.Lanes[i];
+                var upstreamId = string.IsNullOrWhiteSpace(lane.UpstreamId)
+                    ? Gateway.Domain.Models.UpstreamConfig.DefaultUpstreamId
+                    : lane.UpstreamId.Trim().ToLowerInvariant();
+                var normalizedLaneId = lane.Id.Trim().ToLowerInvariant();
                 laneCountTasks[i] = laneBatch.SortedSetLengthAsync(
-                    $"gw:win:lane:{snapshot.Lanes[i].Id}",
+                    $"gw:{{{upstreamId}}}:win:lane:{normalizedLaneId}",
                     cutoff,
                     double.PositiveInfinity,
                     Exclude.Start);

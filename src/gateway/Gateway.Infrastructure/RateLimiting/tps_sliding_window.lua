@@ -1,10 +1,10 @@
 -- ============================================================================
 -- Script Lua Atomico de Controle de TPS, Fair-Share e Emprestimo Dinamico
 -- ============================================================================
--- KEYS[1]: chave da janela global (ex.: "gw:win:global" ou "gw:win:upstream:{id}:global")
--- KEYS[2]: chave da janela da lane atual (ex.: "gw:win:lane:payments")
--- KEYS[3]: ZSET de demanda ativa por prioridade (ex.: "gw:demand:priorities")
--- KEYS[4]: (opcional) chave de sub-cota por cliente (ex.: "gw:win:lane:orders:client:svc-a")
+-- KEYS[1]: chave da janela global (ex.: "gw:{default}:win:global" ou "gw:{partner-b}:win:global")
+-- KEYS[2]: chave da janela da lane atual (ex.: "gw:{default}:win:lane:payments")
+-- KEYS[3]: ZSET de demanda ativa por prioridade (ex.: "gw:{default}:demand:priorities")
+-- KEYS[4]: (opcional) chave de sub-cota por cliente (ex.: "gw:{default}:win:lane:orders:client:svc-a")
 --
 -- ARGV[1]: effectiveGlobalMaxTps (inteiro >= 1; ex.: 25 - safetyMargin - aimd)
 -- ARGV[2]: laneId (string)

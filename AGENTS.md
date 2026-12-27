@@ -23,7 +23,7 @@ Hexagonal `.NET 10` API gateway enforcing strict upstream TPS ceilings (`25 TPS`
 - Never commit `.env` or plaintext credentials; use `.env.example` as reference.
 - Keep `Gateway.Domain` free of external NuGet dependencies.
 - Keep `GatewayProxyController` hot path non-blocking (`ValidateBearerHeaderAsync`, singleton `GatewayHttpTransformer`, no boxing).
-- Always isolate `EnforcementMode.Shadow` from `gw:win:global` and AIMD feedback.
+- Always isolate `EnforcementMode.Shadow` from `gw:{upstreamId}:win:global` and AIMD feedback.
 - Maintain `sum(lanes[].baseTps) <= globalMaxTps - safetyMarginTps` (per upstream when `upstreams[]` is configured).
 - Keep `/metrics` isolated on `MANAGEMENT_PORT` (`9090`) and `/health/ready` as the Docker Compose dependency healthcheck.
 - Maintain combined line coverage `>= 90%` across `Gateway.UnitTests` and `Gateway.IntegrationTests`.

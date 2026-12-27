@@ -161,11 +161,26 @@ public sealed class RedisClusterAimdController : IAimdController, IDisposable
         }
     }
 
-    public async Task SyncAllFromRedisAsync(CancellationToken cancellationToken = default)
+    public async Task SyncAllFromRedisAsync(IEnumerable<string>? additionalUpstreamIds = null, CancellationToken cancellationToken = default)
     {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var upstreamId in _local.TrackedUpstreamIds())
         {
-            await SyncFromRedisAsync(upstreamId, cancellationToken);
+            if (seen.Add(NormalizeId(upstreamId)))
+            {
+                await SyncFromRedisAsync(upstreamId, cancellationToken);
+            }
+        }
+
+        if (additionalUpstreamIds is not null)
+        {
+            foreach (var upstreamId in additionalUpstreamIds)
+            {
+                if (seen.Add(NormalizeId(upstreamId)))
+                {
+                    await SyncFromRedisAsync(upstreamId, cancellationToken);
+                }
+            }
         }
     }
 
@@ -245,24 +260,18 @@ public sealed class RedisClusterAimdController : IAimdController, IDisposable
     public static RedisKey GetReductionKey(string upstreamId)
     {
         var id = NormalizeId(upstreamId);
-        return string.Equals(id, UpstreamConfig.DefaultUpstreamId, StringComparison.Ordinal)
-            ? new RedisKey("gw:aimd:reduction")
-            : new RedisKey($"gw:aimd:{id}:reduction");
+        return new RedisKey($"gw:{{{id}}}:aimd:reduction");
     }
 
     public static RedisKey GetCooldownKey(string upstreamId)
     {
         var id = NormalizeId(upstreamId);
-        return string.Equals(id, UpstreamConfig.DefaultUpstreamId, StringComparison.Ordinal)
-            ? new RedisKey("gw:aimd:cooldown")
-            : new RedisKey($"gw:aimd:{id}:cooldown");
+        return new RedisKey($"gw:{{{id}}}:aimd:cooldown");
     }
 
     public static RedisKey GetRecoveryCooldownKey(string upstreamId)
     {
         var id = NormalizeId(upstreamId);
-        return string.Equals(id, UpstreamConfig.DefaultUpstreamId, StringComparison.Ordinal)
-            ? new RedisKey("gw:aimd:recovery_cooldown")
-            : new RedisKey($"gw:aimd:{id}:recovery_cooldown");
+        return new RedisKey($"gw:{{{id}}}:aimd:recovery_cooldown");
     }
 }

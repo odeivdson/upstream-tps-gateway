@@ -58,12 +58,11 @@ On any rejection, the gateway keeps the last valid snapshot active and exposes `
 | `gw:status:lanes` | JSON String (TTL `5s`) | Per-lane list: `laneId`, `baseTps`, `priority`, `enabled`, `enforcementMode`, `current1sTps`, `borrowedTps` |
 | `gw:instances:{id}` | String (TTL `3s`) | Instance heartbeat for dynamic `replicaCount` discovery |
 | `gw:instances:index` | Set (TTL `5m`) | Index of active gateway instance IDs |
-| `gw:win:global` | Sorted Set (TTL `3s`) | Global `1,000 ms` sliding window timestamps (`nowMs:laneId:seq`) for default upstream |
-| `gw:win:upstream:{id}:global` | Sorted Set (TTL `3s`) | Global `1,000 ms` sliding window timestamps for named upstream `{id}` |
-| `gw:win:lane:{id}` | Sorted Set (TTL `3s`) | Per-lane `1,000 ms` sliding window timestamps |
-| `gw:win:lane:{id}:client:{azp}` | Sorted Set (TTL `3s`) | Optional per-client fair-share sub-quota window when `maxTpsPerClient` is configured |
-| `gw:demand:priorities` | Sorted Set (TTL `3s`) | Active priority demand tracking for `headroomTps` reservation (scoped as `gw:demand:upstream:{id}:priorities` for named upstreams) |
-| `gw:aimd:reduction` / `gw:aimd:cooldown` | String (TTL `60s` / `1s`) | Cluster-wide AIMD penalty coordination and distributed debounce (scoped as `gw:aimd:{id}:*` for named upstreams) |
+| `gw:{upstreamId}:win:global` | Sorted Set (TTL `3s`) | Global `1,000 ms` sliding window timestamps (`nowMs:laneId:seq`) using Redis Cluster hash tag `{upstreamId}` (default: `gw:{default}:win:global`) |
+| `gw:{upstreamId}:win:lane:{id}` | Sorted Set (TTL `3s`) | Per-lane `1,000 ms` sliding window timestamps (lowercased `upstreamId` and `laneId`) |
+| `gw:{upstreamId}:win:lane:{id}:client:{azp}` | Sorted Set (TTL `3s`) | Optional per-client fair-share sub-quota window when `maxTpsPerClient` is configured |
+| `gw:{upstreamId}:demand:priorities` | Sorted Set (TTL `3s`) | Active priority demand tracking for `headroomTps` reservation |
+| `gw:{upstreamId}:aimd:reduction` / `gw:{upstreamId}:aimd:cooldown` / `gw:{upstreamId}:aimd:recovery_cooldown` | String (TTL `60s` / `1s` / `1s`) | Cluster-wide AIMD penalty coordination and distributed debounce (same `{upstreamId}` hash slot) |
 | `gw:config:invalidate` | Pub/Sub channel | Instant configuration reload hint published by `/_internal/config` and subscribed by `MongoConfigSyncWorker` |
 
 ---
