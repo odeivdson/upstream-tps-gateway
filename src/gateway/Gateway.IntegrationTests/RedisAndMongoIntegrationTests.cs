@@ -41,8 +41,8 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
     {
         var db = _redis.GetDatabase();
         await db.KeyDeleteAsync([
-            "gw:win:global", "gw:demand:priorities",
-            "gw:win:lane:payments", "gw:win:lane:default",
+            "gw:{default}:win:global", "gw:{default}:demand:priorities",
+            "gw:{default}:win:lane:payments", "gw:{default}:win:lane:default",
             "gw:instances:index", "gw:instances:gw-test-1",
             "gw:status:global", "gw:status:lanes", "gw:status:instances:gw-test-1"
         ]);
@@ -87,7 +87,7 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
             Assert.True(d.IsAllowed);
         }
 
-        var globalCount = await _redis.GetDatabase().SortedSetLengthAsync("gw:win:global");
+        var globalCount = await _redis.GetDatabase().SortedSetLengthAsync("gw:{default}:win:global");
         Assert.Equal(0, globalCount);
 
         var payDecision = await limiter.TryAcquireAsync(payments, 25, CancellationToken.None);
@@ -212,9 +212,11 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
     {
         await FlushRedisAsync();
         var db = _redis.GetDatabase();
-        await db.KeyDeleteAsync(["gw:win:upstream:partner-b:global", "gw:demand:upstream:partner-b:priorities",
-            "gw:win:lane:orders", "gw:win:lane:orders:client:svc-a", "gw:win:lane:orders:client:svc-b",
-            "gw:win:lane:partner-b-lane"]);
+        await db.KeyDeleteAsync([
+            "gw:{partner-b}:win:global", "gw:{partner-b}:demand:priorities",
+            "gw:{default}:win:lane:orders", "gw:{default}:win:lane:orders:client:svc-a", "gw:{default}:win:lane:orders:client:svc-b",
+            "gw:{partner-b}:win:lane:partner-b-lane"
+        ]);
 
         var limiter = new RedisLuaRateLimiter(_redis, headroomTps: 0);
         var orders = new LaneConfig("orders", 6, 2, true, EnforcementMode.Enforce, new HashSet<string>(), [], "default", MaxTpsPerClient: 2);
@@ -232,14 +234,14 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
 
         // Named upstream uses its own global sliding window key
         Assert.True((await limiter.TryAcquireAsync(partnerB, 10, CancellationToken.None)).IsAllowed);
-        Assert.Equal(1, await db.SortedSetLengthAsync("gw:win:upstream:partner-b:global"));
+        Assert.Equal(1, await db.SortedSetLengthAsync("gw:{partner-b}:win:global"));
     }
 
     [Fact]
     public async Task RedisClusterAimd_Should_Coordinate_Reduction_RefreshTtl_And_Debounce_Recovery()
     {
         var db = _redis.GetDatabase();
-        await db.KeyDeleteAsync(["gw:aimd:reduction", "gw:aimd:cooldown", "gw:aimd:recovery_cooldown"]);
+        await db.KeyDeleteAsync(["gw:{default}:aimd:reduction", "gw:{default}:aimd:cooldown", "gw:{default}:aimd:recovery_cooldown"]);
 
         var localA = new AimdCeilingController(recoverySuccessThreshold: 2, maxReductionTps: 10, decreaseCooldownMs: 1000);
         var localB = new AimdCeilingController(recoverySuccessThreshold: 2, maxReductionTps: 10, decreaseCooldownMs: 1000);
@@ -260,7 +262,7 @@ public sealed class RedisAndMongoIntegrationTests : IAsyncLifetime
         Assert.Equal(1, replicaB.CurrentReductionTps); // debounced (still 1, not 0)
 
         // TTL remains set on reduction key
-        var ttl = await db.KeyTimeToLiveAsync("gw:aimd:reduction");
+        var ttl = await db.KeyTimeToLiveAsync("gw:{default}:aimd:reduction");
         Assert.NotNull(ttl);
         Assert.True(ttl!.Value.TotalSeconds > 10);
     }

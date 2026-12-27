@@ -141,7 +141,7 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
     {
         try
         {
-            await ResetDefaultMongoConfigAsync();
+            await ResetDefaultMongoConfigAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
         catch
         {
@@ -169,10 +169,13 @@ public sealed class GatewayE2EFixture : IAsyncLifetime
 
     public async Task ResetFornecedorMetricsAndWaitWindowAsync()
     {
-        await Http.PostAsync($"{FornecedorBaseUrl}/metrics/reset", null);
-        await Redis.GetDatabase().KeyDeleteAsync(["gw:win:global", "gw:demand:priorities",
-            "gw:win:lane:payments", "gw:win:lane:orders", "gw:win:lane:customers",
-            "gw:win:lane:notifications", "gw:win:lane:default"]);
+        using var resetResp = await Http.PostAsync($"{FornecedorBaseUrl}/metrics/reset", null);
+        await Redis.GetDatabase().KeyDeleteAsync([
+            "gw:{default}:win:global", "gw:{default}:demand:priorities",
+            "gw:{default}:win:lane:payments", "gw:{default}:win:lane:orders", "gw:{default}:win:lane:customers",
+            "gw:{default}:win:lane:notifications", "gw:{default}:win:lane:default",
+            "gw:{default}:aimd:reduction", "gw:{default}:aimd:cooldown", "gw:{default}:aimd:recovery_cooldown"
+        ]);
         await Task.Delay(1100);
     }
 

@@ -1057,12 +1057,12 @@ public sealed class CoverageBoosterTests
         // Aimd & RedisClusterAimdController disconnected / key helpers
         var localAimd = new AimdCeilingController();
         Assert.True(localAimd.CurrentEffectiveMaxTps > 0);
-        Assert.Equal("gw:aimd:reduction", RedisClusterAimdController.GetReductionKey("default").ToString());
-        Assert.Equal("gw:aimd:partner-x:reduction", RedisClusterAimdController.GetReductionKey("Partner-X").ToString());
-        Assert.Equal("gw:aimd:cooldown", RedisClusterAimdController.GetCooldownKey("default").ToString());
-        Assert.Equal("gw:aimd:partner-x:cooldown", RedisClusterAimdController.GetCooldownKey("Partner-X").ToString());
-        Assert.Equal("gw:aimd:recovery_cooldown", RedisClusterAimdController.GetRecoveryCooldownKey("default").ToString());
-        Assert.Equal("gw:aimd:partner-x:recovery_cooldown", RedisClusterAimdController.GetRecoveryCooldownKey("Partner-X").ToString());
+        Assert.Equal("gw:{default}:aimd:reduction", RedisClusterAimdController.GetReductionKey("default").ToString());
+        Assert.Equal("gw:{partner-x}:aimd:reduction", RedisClusterAimdController.GetReductionKey("Partner-X").ToString());
+        Assert.Equal("gw:{default}:aimd:cooldown", RedisClusterAimdController.GetCooldownKey("default").ToString());
+        Assert.Equal("gw:{partner-x}:aimd:cooldown", RedisClusterAimdController.GetCooldownKey("Partner-X").ToString());
+        Assert.Equal("gw:{default}:aimd:recovery_cooldown", RedisClusterAimdController.GetRecoveryCooldownKey("default").ToString());
+        Assert.Equal("gw:{partner-x}:aimd:recovery_cooldown", RedisClusterAimdController.GetRecoveryCooldownKey("Partner-X").ToString());
 
         // ResilientRateLimiter shadow denied global via Lua not reachable without Redis, cover SnapshotValidator extra error branches
         Assert.False(SnapshotValidator.ValidateAndBuild(null, DateTimeOffset.UtcNow).IsValid);

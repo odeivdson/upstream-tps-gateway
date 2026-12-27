@@ -181,7 +181,7 @@ public sealed class GatewayE2EScenariosTests
 
         await _fx.ResetFornecedorMetricsAndWaitWindowAsync();
         // Saturate global window with Enforce lane (orders) first, because Shadow mode is
-        // intentionally isolated and never writes into gw:win:global.
+        // intentionally isolated and never writes into gw:{default}:win:global.
         var enforceFill = await Task.WhenAll(Enumerable.Range(0, 25)
             .Select(_ => _fx.SendGatewayRequestAsync(HttpMethod.Get, "/api/v1/orders", ordersToken)));
         DisposeAll(enforceFill);
