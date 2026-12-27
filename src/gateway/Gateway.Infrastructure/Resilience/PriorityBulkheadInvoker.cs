@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using Gateway.Domain.Models;
+using Gateway.Domain.Validation;
 
 namespace Gateway.Infrastructure.Resilience;
 
@@ -21,8 +22,9 @@ public sealed class PriorityBulkheadInvoker : IDisposable
     private readonly X509Certificate2? _clientCertificate;
     private readonly string _mtlsAuthProfile;
     private readonly bool _blockInternalIps;
+    private readonly TimeSpan _retireGracePeriod;
     private readonly ConcurrentDictionary<string, InvokerPair> _invokersByUpstream = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<HttpMessageInvoker> _retiredInvokers = new();
+    private readonly Queue<(HttpMessageInvoker Invoker, DateTimeOffset DisposeAtUtc)> _retiredInvokers = new();
     private readonly object _retireLock = new();
 
     public PriorityBulkheadInvoker(
@@ -32,7 +34,8 @@ public sealed class PriorityBulkheadInvoker : IDisposable
         TimeSpan? pooledLifetime = null,
         X509Certificate2? clientCertificate = null,
         string mtlsAuthProfile = "mtls",
-        bool blockInternalIps = false)
+        bool blockInternalIps = false,
+        TimeSpan? retireGracePeriod = null)
     {
         _defaultHighPriorityConnections = Math.Max(4, defaultHighPriorityConnections);
         _defaultNormalPriorityConnections = Math.Max(4, defaultNormalPriorityConnections);
@@ -41,6 +44,7 @@ public sealed class PriorityBulkheadInvoker : IDisposable
         _clientCertificate = clientCertificate;
         _mtlsAuthProfile = string.IsNullOrWhiteSpace(mtlsAuthProfile) ? "mtls" : mtlsAuthProfile.Trim();
         _blockInternalIps = blockInternalIps;
+        _retireGracePeriod = retireGracePeriod ?? TimeSpan.FromSeconds(45);
     }
 
     public HttpMessageInvoker GetInvoker(LaneConfig lane, UpstreamConfig? upstream = null)
@@ -82,11 +86,7 @@ public sealed class PriorityBulkheadInvoker : IDisposable
 
             if (_invokersByUpstream.TryUpdate(upId, created, existing))
             {
-                lock (_retireLock)
-                {
-                    _retiredInvokers.Add(existing.HighPriority);
-                    _retiredInvokers.Add(existing.NormalPriority);
-                }
+                RetirePairAndDrainExpired(existing);
                 return lane.Priority <= 1 ? created.HighPriority : created.NormalPriority;
             }
 
@@ -143,19 +143,69 @@ public sealed class PriorityBulkheadInvoker : IDisposable
         return new HttpMessageInvoker(handler, disposeHandler: true);
     }
 
-    private static bool IsInternalOrDisallowed(IPAddress ip)
+    private void RetirePairAndDrainExpired(InvokerPair oldPair)
     {
-        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
-            return true;
+        var now = DateTimeOffset.UtcNow;
+        var disposeAt = now + _retireGracePeriod;
+        List<HttpMessageInvoker>? toDispose = null;
 
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        lock (_retireLock)
         {
-            var b = ip.GetAddressBytes();
-            return (b[0] == 169 && b[1] == 254) || (b[0] >= 224 && b[0] <= 239);
+            while (_retiredInvokers.Count > 0 && _retiredInvokers.Peek().DisposeAtUtc <= now)
+            {
+                toDispose ??= new List<HttpMessageInvoker>();
+                toDispose.Add(_retiredInvokers.Dequeue().Invoker);
+            }
+
+            _retiredInvokers.Enqueue((oldPair.HighPriority, disposeAt));
+            _retiredInvokers.Enqueue((oldPair.NormalPriority, disposeAt));
         }
 
-        return ip.IsIPv6LinkLocal || ip.IsIPv6Multicast;
+        if (toDispose is not null)
+        {
+            foreach (var inv in toDispose)
+            {
+                inv.Dispose();
+            }
+        }
     }
+
+    public int RetiredPoolCount
+    {
+        get
+        {
+            lock (_retireLock)
+            {
+                return _retiredInvokers.Count;
+            }
+        }
+    }
+
+    public void DrainExpiredRetiredInvokers(DateTimeOffset? asOfUtc = null)
+    {
+        var now = asOfUtc ?? DateTimeOffset.UtcNow;
+        List<HttpMessageInvoker>? toDispose = null;
+
+        lock (_retireLock)
+        {
+            while (_retiredInvokers.Count > 0 && _retiredInvokers.Peek().DisposeAtUtc <= now)
+            {
+                toDispose ??= new List<HttpMessageInvoker>();
+                toDispose.Add(_retiredInvokers.Dequeue().Invoker);
+            }
+        }
+
+        if (toDispose is not null)
+        {
+            foreach (var inv in toDispose)
+            {
+                inv.Dispose();
+            }
+        }
+    }
+
+    private static bool IsInternalOrDisallowed(IPAddress ip) =>
+        UpstreamIpGuard.IsInternalOrDisallowed(ip);
 
     public void Dispose()
     {
@@ -167,11 +217,10 @@ public sealed class PriorityBulkheadInvoker : IDisposable
 
         lock (_retireLock)
         {
-            foreach (var inv in _retiredInvokers)
+            while (_retiredInvokers.Count > 0)
             {
-                inv.Dispose();
+                _retiredInvokers.Dequeue().Invoker.Dispose();
             }
-            _retiredInvokers.Clear();
         }
 
         _clientCertificate?.Dispose();

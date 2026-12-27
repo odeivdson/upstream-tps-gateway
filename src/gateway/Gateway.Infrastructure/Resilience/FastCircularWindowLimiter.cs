@@ -37,8 +37,14 @@ public sealed class FastCircularWindowLimiter
         Array.Fill(_slots, long.MinValue);
     }
 
-    public bool TryAcquire()
+    public bool TryAcquire() => TryAcquireWithSlot(out _, out _, out _);
+
+    public bool TryAcquireWithSlot(out int slotIndex, out long acquiredTimestamp, out long previousTimestamp)
     {
+        slotIndex = -1;
+        acquiredTimestamp = 0;
+        previousTimestamp = long.MinValue;
+
         if (Capacity <= 0)
             return false;
 
@@ -69,11 +75,26 @@ public sealed class FastCircularWindowLimiter
                     if (Interlocked.CompareExchange(ref _head, nextHead, currentHead) == currentHead)
                         break;
                 }
+
+                slotIndex = idx;
+                acquiredTimestamp = now;
+                previousTimestamp = oldestInSlot;
                 return true;
             }
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Reverte a reserva de um slot caso um limitador composto (ex.: InstanceLimiter) negue a admissao.
+    /// </summary>
+    public void Rollback(int slotIndex, long acquiredTimestamp, long previousTimestamp)
+    {
+        if (slotIndex < 0 || slotIndex >= _slots.Length)
+            return;
+
+        Interlocked.CompareExchange(ref _slots[slotIndex], previousTimestamp, acquiredTimestamp);
     }
 
     public int GetRetryAfterMs()

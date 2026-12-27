@@ -64,14 +64,14 @@ public sealed class ResilientRateLimiter : IRateLimiter
             return ApplyEnforcementMode(lane, EvaluateLocal(snapshot, lane, upstreamId, effectiveGlobalMax, clientId));
         }
 
-        if (_circuitBreaker.TryEnter(out var isProbe))
+        if (_circuitBreaker.TryEnter(out var isProbe, out var probeToken))
         {
             var probeSettled = false;
             try
             {
                 var evalCt = isProbe ? CancellationToken.None : cancellationToken;
                 var decision = await _redisLimiter.TryAcquireAsync(lane, effectiveGlobalMax, evalCt, clientId);
-                _circuitBreaker.RecordSuccess(isProbe);
+                _circuitBreaker.RecordSuccess(isProbe, probeToken);
                 probeSettled = true;
 
                 if (decision.Kind == QuotaDecisionKind.AllowedBorrowed && lane.EnforcementMode != EnforcementMode.Shadow)
@@ -87,7 +87,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
             }
             catch
             {
-                _circuitBreaker.RecordFailure(isProbe);
+                _circuitBreaker.RecordFailure(isProbe, probeToken);
                 probeSettled = true;
                 return ApplyEnforcementMode(lane, EvaluateLocal(snapshot, lane, upstreamId, effectiveGlobalMax, clientId));
             }
@@ -95,7 +95,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
             {
                 if (isProbe && !probeSettled)
                 {
-                    _circuitBreaker.ReleaseHalfOpenProbe();
+                    _circuitBreaker.ReleaseHalfOpenProbe(probeToken);
                 }
             }
         }
@@ -172,7 +172,7 @@ public sealed class ResilientRateLimiter : IRateLimiter
                 limiter.GetRetryAfterMs());
         }
 
-        if (!limiter.TryAcquire())
+        if (!limiter.TryAcquireWithSlot(out var slotIdx, out var acquiredTs, out var previousTs))
         {
             return new QuotaDecision(
                 false,
@@ -185,6 +185,8 @@ public sealed class ResilientRateLimiter : IRateLimiter
 
         if (!table.InstanceLimiter.TryAcquire())
         {
+            // Reverte slot da lane para nao queimar cota local quando o teto global da instancia nega
+            limiter.Rollback(slotIdx, acquiredTs, previousTs);
             return new QuotaDecision(
                 false,
                 QuotaDecisionKind.DeniedLocalLimit,

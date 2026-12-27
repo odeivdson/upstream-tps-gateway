@@ -31,6 +31,7 @@ public sealed class LockFreeCircuitBreaker
     private long _openedUntilTick;
     private int _halfOpenProbeInFlight;
     private long _probeStartedTick;
+    private long _probeToken;
     private long _cooldownUntilTick;
 
     public LockFreeCircuitBreaker(
@@ -55,8 +56,12 @@ public sealed class LockFreeCircuitBreaker
     public CircuitState CurrentState => (CircuitState)Volatile.Read(ref _state);
     public bool IsInCooldown => _tickProvider() < Volatile.Read(ref _cooldownUntilTick);
 
-    public bool TryEnter(out bool isHalfOpenProbe)
+    public bool TryEnter(out bool isHalfOpenProbe) =>
+        TryEnter(out isHalfOpenProbe, out _);
+
+    public bool TryEnter(out bool isHalfOpenProbe, out long probeToken)
     {
+        probeToken = 0;
         var state = (CircuitState)Volatile.Read(ref _state);
 
         if (state == CircuitState.Closed)
@@ -98,6 +103,7 @@ public sealed class LockFreeCircuitBreaker
             }
 
             Volatile.Write(ref _probeStartedTick, now);
+            probeToken = Interlocked.Increment(ref _probeToken);
             isHalfOpenProbe = true;
             return true;
         }
@@ -107,7 +113,8 @@ public sealed class LockFreeCircuitBreaker
             (CircuitState)Volatile.Read(ref _state) == CircuitState.HalfOpen &&
             Interlocked.CompareExchange(ref _probeStartedTick, now, started) == started)
         {
-            _logger?.LogWarning("CircuitBreaker '{Name}' reclaimed orphaned HalfOpen probe after {LeaseMs}ms.", _name, _probeLeaseMs);
+            probeToken = Interlocked.Increment(ref _probeToken);
+            _logger?.LogWarning("CircuitBreaker '{Name}' reclaimed orphaned HalfOpen probe after {LeaseMs}ms (token={Token}).", _name, _probeLeaseMs, probeToken);
             isHalfOpenProbe = true;
             return true;
         }
@@ -116,33 +123,71 @@ public sealed class LockFreeCircuitBreaker
         return false;
     }
 
-    public void RecordSuccess(bool wasHalfOpenProbe)
-    {
-        Volatile.Write(ref _consecutiveFailures, 0);
+    public void RecordSuccess(bool wasHalfOpenProbe) =>
+        RecordSuccess(wasHalfOpenProbe, Volatile.Read(ref _probeToken));
 
-        if (wasHalfOpenProbe)
+    public void RecordSuccess(bool wasHalfOpenProbe, long probeToken)
+    {
+        if (!wasHalfOpenProbe)
         {
-            Volatile.Write(ref _cooldownUntilTick, _tickProvider() + _cooldownMs);
-            Volatile.Write(ref _state, (int)CircuitState.Closed);
-            Volatile.Write(ref _probeStartedTick, 0);
-            Volatile.Write(ref _halfOpenProbeInFlight, 0);
-            _logger?.LogInformation("CircuitBreaker '{Name}' transitioned HalfOpen -> Closed (cooldownMs={CooldownMs}).", _name, _cooldownMs);
+            Volatile.Write(ref _consecutiveFailures, 0);
+            return;
         }
-    }
 
-    public void ReleaseHalfOpenProbe()
-    {
+        // Ignora probe orfa/substituida por reclaim
+        if (probeToken != Volatile.Read(ref _probeToken) ||
+            (CircuitState)Volatile.Read(ref _state) != CircuitState.HalfOpen)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _state, (int)CircuitState.Closed, (int)CircuitState.HalfOpen) != (int)CircuitState.HalfOpen)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _consecutiveFailures, 0);
+        Volatile.Write(ref _cooldownUntilTick, _tickProvider() + _cooldownMs);
         Volatile.Write(ref _probeStartedTick, 0);
         Volatile.Write(ref _halfOpenProbeInFlight, 0);
-        _logger?.LogDebug("CircuitBreaker '{Name}' released cancelled HalfOpen probe.", _name);
+        _logger?.LogInformation("CircuitBreaker '{Name}' transitioned HalfOpen -> Closed (cooldownMs={CooldownMs}).", _name, _cooldownMs);
     }
 
-    public void RecordFailure(bool wasHalfOpenProbe)
+    public void ReleaseHalfOpenProbe() =>
+        ReleaseHalfOpenProbe(Volatile.Read(ref _probeToken));
+
+    public void ReleaseHalfOpenProbe(long probeToken)
+    {
+        if (probeToken != Volatile.Read(ref _probeToken) ||
+            (CircuitState)Volatile.Read(ref _state) != CircuitState.HalfOpen)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _probeStartedTick, 0);
+        Volatile.Write(ref _halfOpenProbeInFlight, 0);
+        _logger?.LogDebug("CircuitBreaker '{Name}' released cancelled HalfOpen probe (token={Token}).", _name, probeToken);
+    }
+
+    public void RecordFailure(bool wasHalfOpenProbe) =>
+        RecordFailure(wasHalfOpenProbe, Volatile.Read(ref _probeToken));
+
+    public void RecordFailure(bool wasHalfOpenProbe, long probeToken)
     {
         if (wasHalfOpenProbe)
         {
+            if (probeToken != Volatile.Read(ref _probeToken) ||
+                (CircuitState)Volatile.Read(ref _state) != CircuitState.HalfOpen)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _state, (int)CircuitState.Open, (int)CircuitState.HalfOpen) != (int)CircuitState.HalfOpen)
+            {
+                return;
+            }
+
             Volatile.Write(ref _openedUntilTick, _tickProvider() + _openDurationMs);
-            Volatile.Write(ref _state, (int)CircuitState.Open);
             Volatile.Write(ref _probeStartedTick, 0);
             Volatile.Write(ref _halfOpenProbeInFlight, 0);
             _logger?.LogWarning("CircuitBreaker '{Name}' transitioned HalfOpen -> Open (openDurationMs={OpenDurationMs}).", _name, _openDurationMs);
