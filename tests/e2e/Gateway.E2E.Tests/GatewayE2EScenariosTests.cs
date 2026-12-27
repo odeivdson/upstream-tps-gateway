@@ -151,9 +151,11 @@ public sealed class GatewayE2EScenariosTests
         var scenario = Scenario.Create("gateway_sustained_load", async _ =>
         {
             using var resp = await _fx.SendGatewayRequestAsync(HttpMethod.Get, "/api/v1/orders", ordersToken);
+            var payload = await resp.Content.ReadAsByteArrayAsync();
+            var statusCode = ((int)resp.StatusCode).ToString();
             return resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.TooManyRequests
-                ? Response.Ok()
-                : Response.Fail();
+                ? Response.Ok(statusCode: statusCode, sizeBytes: payload.Length)
+                : Response.Fail(statusCode: statusCode, sizeBytes: payload.Length);
         })
         .WithoutWarmUp()
         .WithLoadSimulations(Simulation.Inject(rate: 30, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(15)));
@@ -161,6 +163,8 @@ public sealed class GatewayE2EScenariosTests
         // ReportingInterval default/minimo no NBomber e 5s: cenarios < 5s geram tabela final, mas charts vazios
         var stats = NBomberRunner
             .RegisterScenarios(scenario)
+            .WithTestSuite("upstream-tps-gateway")
+            .WithTestName("gateway-sustained-load-30rps")
             .WithReportingInterval(TimeSpan.FromSeconds(5))
             .Run();
         Assert.True(stats.ScenarioStats[0].Ok.Request.Count > 0, "Expected NBomber requests to succeed (200 or 429).");
@@ -172,12 +176,14 @@ public sealed class GatewayE2EScenariosTests
             Assert.True(m.RootElement.GetProperty("maxObservedWindowCount").GetInt32() <= 25);
         }
 
-        var vMut = GatewayE2EFixture.BuildDefaultConfig(baseVersion + 1);
+        // Recomputa versao monotona apos o teste de carga de 15s
+        var mutVersion = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var vMut = GatewayE2EFixture.BuildDefaultConfig(mutVersion);
         var lanes = vMut["lanes"].AsBsonArray;
         lanes[2].AsBsonDocument["enforcementMode"] = "shadow";
         lanes[3].AsBsonDocument["enabled"] = false;
         await _fx.UpsertMongoConfigAsync(vMut);
-        await _fx.WaitForConfigVersionAsync(baseVersion + 1);
+        await _fx.WaitForConfigVersionAsync(mutVersion);
 
         using var disabledResp = await _fx.SendGatewayRequestAsync(HttpMethod.Post, "/api/v1/notifications", custToken);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, disabledResp.StatusCode);
@@ -203,7 +209,7 @@ public sealed class GatewayE2EScenariosTests
             DisposeAll(shadowBurst);
         }
 
-        var invalidVer = baseVersion + 2;
+        var invalidVer = mutVersion + 1;
         var invalidDoc = GatewayE2EFixture.BuildDefaultConfig(invalidVer);
         invalidDoc["globalMaxTps"] = 5;
         await _fx.UpsertMongoConfigAsync(invalidDoc);
@@ -212,12 +218,13 @@ public sealed class GatewayE2EScenariosTests
         using var statusResp = await _fx.SendGatewayRequestAsync(HttpMethod.Get, "/_internal/status", opsToken);
         statusResp.EnsureSuccessStatusCode();
         using var statusDoc = JsonDocument.Parse(await statusResp.Content.ReadAsStringAsync());
-        Assert.Equal(baseVersion + 1, statusDoc.RootElement.GetProperty("activeConfigVersion").GetInt64());
+        Assert.Equal(mutVersion, statusDoc.RootElement.GetProperty("activeConfigVersion").GetInt64());
         Assert.Equal(invalidVer, statusDoc.RootElement.GetProperty("lastRejectedVersion").GetInt64());
         Assert.False(string.IsNullOrEmpty(statusDoc.RootElement.GetProperty("lastValidationError").GetString()));
 
-        await _fx.ResetDefaultMongoConfigAsync(baseVersion + 3);
-        await _fx.WaitForConfigVersionAsync(baseVersion + 3);
+        var restoreVer = invalidVer + 1;
+        await _fx.ResetDefaultMongoConfigAsync(restoreVer);
+        await _fx.WaitForConfigVersionAsync(restoreVer);
     }
 
     [Fact]
